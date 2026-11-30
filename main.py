@@ -18,7 +18,7 @@ import urllib.error
 import ssl
 _NCZ_SSL_CTX = ssl.create_default_context()     # one shared context: a fresh one per urlopen re-reads the cert store (~13 ms each)
 
-# -- NCZ Cloud: replaces Firebase (accounts + database). Deploy the ncz-cloud project, then set its address here. --
+# -- NCZ Cloud: now only used by NCZ Drive (accounts + database are on Firebase again, see FIREBASE_* below). --
 NCZ_CLOUD_URL = "https://ncz-cloud.pages.dev"
 
 # -- NCZ file hosting: replaces the old GitHub releases repo, same folder layout --
@@ -474,8 +474,8 @@ AE_GAME_NAME = "Five Nights at NCZ AE"
 NCZ2_GAME_NAME = "Five Nights at NCZ 2"
 NCZFRONT_URL = "https://acapesfront.duckdns.org:9000/"
 
-FIREBASE_API_KEY = "ncz-cloud"                  # unused by NCZ Cloud, only has to be non-empty
-FIREBASE_DB_URL = NCZ_CLOUD_URL + "/api/db"      # was Firebase; NCZ Cloud speaks the same REST format
+FIREBASE_API_KEY = "AIzaSyBEphV3IipXeUUIpgP6XYrtPG3RrZ-wPt4"     # Firebase accounts + database (back from NCZ Cloud)
+FIREBASE_DB_URL = "https://ncz-games-launcher-default-rtdb.europe-west1.firebasedatabase.app"
 
 def accent_icon_path():
     """Where the accent-recolored icon lives. assets/ is inside the bundle (re-extracted on every launch), so it
@@ -1075,8 +1075,8 @@ def launch_args_for(key):
     return parse_launch_options(get_launch_options(key))
 
 CLOUD_TIMEOUT = 20
-FIREBASE_AUTH_URL = NCZ_CLOUD_URL + "/api/auth/accounts:{action}?key={key}"
-FIREBASE_TOKEN_URL = NCZ_CLOUD_URL + "/api/auth/token?key={key}"
+FIREBASE_AUTH_URL = "https://identitytoolkit.googleapis.com/v1/accounts:{action}?key={key}"
+FIREBASE_TOKEN_URL = "https://securetoken.googleapis.com/v1/token?key={key}"
 
 # ── game versions ──
 VERSION_KEYS = ("version", "latest_version", "current_version", "game_version")
