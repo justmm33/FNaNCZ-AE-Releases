@@ -68641,7 +68641,13 @@ def _gta_fetch_media():
 # ── GTA VI install: games-auth.py (from NCZ file hosting) authenticates the purchase, downloads the game and, when it is done,
 # leaves <game folder>/Play-VIctory.cmd behind. The launcher runs it with pythonw inside the game folder, sends its output to a
 # log file and reads the "Progress: x% | Speed: y Mbps | Peers: n" lines (printed about once a second) from that log. ──
-GTA6_HELPER_URL = "https://ncz-file-hosting.pages.dev/api/d/ncz-launcher/games-auth.py?k=cc804fcd25417d26275c2ba7"
+GTA6_HELPER_URL_NCZ = "https://ncz-file-hosting.pages.dev/api/d/ncz-launcher/games-auth.py?k=cc804fcd25417d26275c2ba7"
+# TEMPORARY: until NCZ_GITHUB_UNTIL (00:00 UTC, 1 Dec 2026) the helper comes from GitHub (raw link of the games-auth.py blob page);
+# after that it goes back to NCZ file hosting by itself, no update needed.
+GTA6_HELPER_URL_GITHUB = "https://github.com/justmm33/FNaNCZ-AE-Releases/raw/main/games-auth.py"
+
+def _gta6_helper_url():
+    return GTA6_HELPER_URL_GITHUB if _ncz_on_github() else GTA6_HELPER_URL_NCZ
 GTA6_HELPER_NAME = "games-auth.py"
 GTA6_HELPER_LOG = "games-auth.log"
 GTA6_PLAY_CMD = "Play-VIctory.cmd"
@@ -68743,7 +68749,7 @@ def _gta_fetch_helper(game_dir, on_progress=None, is_cancelled=lambda: False):
     """Downloads games-auth.py (about 119 MB) into the game folder, replacing an older copy, and returns its path.
     on_progress(done_bytes, total_bytes, mbps) is called about 4 times a second with the real, measured speed
     (total is 0 when the server doesn't say how big the file is). Raises RuntimeError("CANCELLED") when cancelled."""
-    req = urllib.request.Request(GTA6_HELPER_URL, headers={"User-Agent": "NCZ-Games-Launcher", "Cache-Control": "no-cache"})
+    req = urllib.request.Request(_gta6_helper_url(), headers={"User-Agent": "NCZ-Games-Launcher", "Cache-Control": "no-cache"})
     path = os.path.join(game_dir, GTA6_HELPER_NAME)
     part = path + ".part"
     last, ok = None, False
