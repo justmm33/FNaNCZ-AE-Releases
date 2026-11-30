@@ -18,14 +18,28 @@ import urllib.error
 import ssl
 _NCZ_SSL_CTX = ssl.create_default_context()     # one shared context: a fresh one per urlopen re-reads the cert store (~13 ms each)
 
+# -- NCZ Cloud: replaces Firebase (accounts + database). Deploy the ncz-cloud project, then set its address here. --
+NCZ_CLOUD_URL = "https://ncz-cloud.pages.dev"
+
 # -- NCZ file hosting: replaces the old GitHub releases repo, same folder layout --
 NCZ_HOST = "https://ncz-file-hosting.pages.dev"
 NCZ_REPO = "ncz-launcher"
 NCZ_KEY = "cc804fcd25417d26275c2ba7"
 
+# -- TEMPORARY SWITCH: until 02:00 in Alexandria (UTC+2) on 1 Dec 2026 = 00:00 UTC, downloads and updates come from the GitHub
+# repo below and NCZ Drive is shut down. After that the launcher goes back to NCZ file hosting on its own (no update needed).
+NCZ_GITHUB_REPO = "justmm33/FNaNCZ-AE-Releases"
+NCZ_GITHUB_UNTIL = 1796083200           # 2026-12-01 00:00:00 UTC
+
+def _ncz_on_github():
+    return time.time() < NCZ_GITHUB_UNTIL
+
 def _ncz_host(path):
     """Download URL of a file in the hosted launcher repo, e.g. _ncz_host("build/NCZ Games Launcher.exe")."""
-    return f"{NCZ_HOST}/api/d/{NCZ_REPO}/{urllib.parse.quote(path.lstrip('/'), safe='/')}?k={NCZ_KEY}"
+    path = path.lstrip('/')
+    if _ncz_on_github():
+        return f"https://raw.githubusercontent.com/{NCZ_GITHUB_REPO}/HEAD/{urllib.parse.quote(path, safe='/')}"
+    return f"{NCZ_HOST}/api/d/{NCZ_REPO}/{urllib.parse.quote(path, safe='/')}?k={NCZ_KEY}"
 
 def _ncz_bust(url):
     """url with a cache-busting t=<time> added (? or & depending on the url)."""
@@ -44,6 +58,8 @@ def _ncz_jsdelivr(url):
     if not m:
         return None
     user, repo = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+    if m.group(5) == "HEAD":
+        return None         # jsDelivr has no HEAD alias: go straight to GitHub
     return f"https://cdn.jsdelivr.net/gh/{user}/{repo}@{m.group(5)}/{m.group(6)}"
 
 def _ncz_fetch_bytes(url, timeout=30, headers=None, mirror="first"):
@@ -458,8 +474,8 @@ AE_GAME_NAME = "Five Nights at NCZ AE"
 NCZ2_GAME_NAME = "Five Nights at NCZ 2"
 NCZFRONT_URL = "https://acapesfront.duckdns.org:9000/"
 
-FIREBASE_API_KEY = "AIzaSyBEphV3IipXeUUIpgP6XYrtPG3RrZ-wPt4"
-FIREBASE_DB_URL = "https://ncz-games-launcher-default-rtdb.europe-west1.firebasedatabase.app"
+FIREBASE_API_KEY = "ncz-cloud"                  # unused by NCZ Cloud, only has to be non-empty
+FIREBASE_DB_URL = NCZ_CLOUD_URL + "/api/db"      # was Firebase; NCZ Cloud speaks the same REST format
 
 def accent_icon_path():
     """Where the accent-recolored icon lives. assets/ is inside the bundle (re-extracted on every launch), so it
@@ -1059,8 +1075,8 @@ def launch_args_for(key):
     return parse_launch_options(get_launch_options(key))
 
 CLOUD_TIMEOUT = 20
-FIREBASE_AUTH_URL = "https://identitytoolkit.googleapis.com/v1/accounts:{action}?key={key}"
-FIREBASE_TOKEN_URL = "https://securetoken.googleapis.com/v1/token?key={key}"
+FIREBASE_AUTH_URL = NCZ_CLOUD_URL + "/api/auth/accounts:{action}?key={key}"
+FIREBASE_TOKEN_URL = NCZ_CLOUD_URL + "/api/auth/token?key={key}"
 
 # ── game versions ──
 VERSION_KEYS = ("version", "latest_version", "current_version", "game_version")
@@ -1142,12 +1158,12 @@ class CloudError(Exception):
         self.code = code
 
 CLOUD_ERROR_MESSAGES = {
-    "EMAIL_EXISTS": "An account with this email already exists. Try logging in instead.",
-    "INVALID_LOGIN_CREDENTIALS": "Wrong email or password.",
-    "INVALID_PASSWORD": "Wrong email or password.",
-    "EMAIL_NOT_FOUND": "Wrong email or password.",
-    "INVALID_EMAIL": "That doesn't look like a valid email address.",
-    "MISSING_EMAIL": "Please enter your email address.",
+    "EMAIL_EXISTS": "That email or username is already taken. Try logging in instead.",
+    "INVALID_LOGIN_CREDENTIALS": "Wrong email/username or password.",
+    "INVALID_PASSWORD": "Wrong email/username or password.",
+    "EMAIL_NOT_FOUND": "Wrong email/username or password.",
+    "INVALID_EMAIL": "That login isn't valid (2-64 characters, no spaces).",
+    "MISSING_EMAIL": "Please enter your email or username.",
     "MISSING_PASSWORD": "Please enter your password.",
     "WEAK_PASSWORD": "Password must be at least 6 characters.",
     "TOO_MANY_ATTEMPTS_TRY_LATER": "Too many attempts. Please wait a bit and try again.",
@@ -2901,8 +2917,7 @@ class DownloadWorker(QThread):
                 part_dir = self.wine_extract_dir + ".part"
                 shutil.rmtree(part_dir, ignore_errors=True)
                 os.makedirs(part_dir, exist_ok=True)
-                with zipfile.ZipFile(dest_path, 'r') as zip_ref:
-                    zip_ref.extractall(part_dir)
+                _extract_zip(dest_path, part_dir)
                 shutil.rmtree(self.wine_extract_dir, ignore_errors=True)
                 os.rename(part_dir, self.wine_extract_dir)
                 if downloaded_here:
@@ -2919,8 +2934,7 @@ class DownloadWorker(QThread):
                 self.status_update.emit("Extracting game files...")
                 extract_dir = installed_game_dir(self.game_name)
                 os.makedirs(extract_dir, exist_ok=True)
-                with zipfile.ZipFile(dest_path, 'r') as zip_ref:
-                    zip_ref.extractall(extract_dir)
+                _extract_zip(dest_path, extract_dir)
 
             if downloaded_here and self.remote_version and not self.wine_extract_dir:
                 record_installed_version(self.game_name, self.remote_version)
@@ -4910,7 +4924,7 @@ class AccountPage(QWidget):
         form.setContentsMargins(0, 0, 0, 0)
         form.setSpacing(8)
         self.email_edit = QLineEdit()
-        self.email_edit.setPlaceholderText("you@example.com")
+        self.email_edit.setPlaceholderText("Email or username")
         self.password_edit = QLineEdit()
         self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.confirm_label = QLabel("Confirm")
@@ -4920,7 +4934,7 @@ class AccountPage(QWidget):
         self.username_edit = QLineEdit()
         self.username_edit.setPlaceholderText("3-20 letters, numbers, _ . -")
         self.username_edit.setMaxLength(20)
-        form.addRow(QLabel("Email"), self.email_edit)
+        form.addRow(QLabel("Email or username"), self.email_edit)
         form.addRow(self.username_label, self.username_edit)
         form.addRow(QLabel("Password"), self.password_edit)
         form.addRow(self.confirm_label, self.confirm_edit)
@@ -5093,8 +5107,8 @@ class AccountPage(QWidget):
     def submit(self):
         email = self.email_edit.text().strip()
         password = self.password_edit.text()
-        if not email or "@" not in email:
-            self.set_status("Enter a valid email address.")
+        if len(email) < 2 or any(ch.isspace() for ch in email):
+            self.set_status("Enter your email or username (no spaces).")
             return
         if len(password) < 6:
             self.set_status("Password must be at least 6 characters.")
@@ -5140,14 +5154,14 @@ class AccountPage(QWidget):
 
     def forgot_password(self):
         email = self.email_edit.text().strip()
-        if not email or "@" not in email:
-            self.set_status("Type your email above first, then click Forgot password.")
+        if len(email) < 2 or any(ch.isspace() for ch in email):
+            self.set_status("Type your email or username above first, then click Forgot password.")
             return
-        busy = BusyDialog("Sending reset email...", lambda: cloud_send_password_reset(email), self)
+        busy = BusyDialog("Sending reset request...", lambda: cloud_send_password_reset(email), self)
         ok, _value, error = busy.run()
         if ok:
             QMessageBox.information(self, "Password Reset",
-                                    "If an account exists for that email, a reset link is on its way.")
+                                    "Your request was sent. An admin will set a new password for your account and tell you.")
         else:
             self.set_status(error)
 
@@ -7923,6 +7937,7 @@ class AdaptiveApp(QMainWindow):
         self.check_for_updates()
         self._init_original()
         self._init_friends()
+        self._init_drive()
         self._init_tray()
         self._init_stop()
         self._init_selfupdate()
@@ -9874,6 +9889,15 @@ class AdaptiveApp(QMainWindow):
 
     # ── background + tray notifications ──
 
+    def _init_drive(self):
+        self.drive_page = DrivePage()
+        self.pages.addWidget(self.drive_page)
+        idx = self.pages.indexOf(self.drive_page)
+        btn = self.make_nav_button("Drive", checkable=True)
+        self.nav_group.addButton(btn, idx)
+        self.nav_group.button(0).parent().layout().insertWidget(6, btn)
+        self.account_page.account_changed.connect(self.drive_page.on_account_changed)
+
     def _init_tray(self):
         self._really_quit = False
         self._tray = None
@@ -9997,6 +10021,7 @@ class AdaptiveApp(QMainWindow):
             if updated:
                 self._selfupdate_sig.updated.emit()
         QTimer.singleShot(1500, lambda: threading.Thread(target=work, daemon=True).start())
+        QTimer.singleShot(5000, lambda: threading.Thread(target=ensure_7zip, daemon=True).start())   # no 7-Zip? fetch it quietly
 
     # ── full library for friends + NCZFront "playing" ──
 
@@ -10693,16 +10718,23 @@ def set_windows_taskbar_identity(window):
     except Exception:    # expected: optional module may be missing
         pass
 
-UPDATE_URL_WIN = _ncz_host("build/NCZ Games Launcher.exe")
-UPDATE_URL_DEB = _ncz_host("build/ncz-games-launcher_7.0_all.deb")
-UPDATE_URL_ARCH = _ncz_host("build/ncz-games-launcher-7.0-1-any.pkg.tar.zst")
-UPDATE_URL_FALLBACK = NCZ_HOST
+def UPDATE_URL_WIN():
+    return _ncz_host("build/NCZ Games Launcher.exe")
+
+def UPDATE_URL_DEB():
+    return _ncz_host("build/ncz-games-launcher_7.0_all.deb")
+
+def UPDATE_URL_ARCH():
+    return _ncz_host("build/ncz-games-launcher-7.0-1-any.pkg.tar.zst")
+
+def UPDATE_URL_FALLBACK():
+    return f"https://github.com/{NCZ_GITHUB_REPO}" if _ncz_on_github() else NCZ_HOST
 
 
 def _launcher_update_url():
     """Download link for the current platform (Windows exe, Debian/Ubuntu .deb, Arch package)."""
     if sys.platform.startswith("win"):
-        return UPDATE_URL_WIN
+        return UPDATE_URL_WIN()
     if sys.platform.startswith("linux"):
         ids = set()
         try:
@@ -10714,10 +10746,10 @@ def _launcher_update_url():
         except OSError:    # expected: file may not exist yet or be unreadable
             pass
         if ids & {"arch", "manjaro", "endeavouros", "cachyos", "garuda", "artix"}:
-            return UPDATE_URL_ARCH
+            return UPDATE_URL_ARCH()
         if ids & {"debian", "ubuntu", "linuxmint", "pop", "zorin", "elementary", "kali", "raspbian"}:
-            return UPDATE_URL_DEB
-    return UPDATE_URL_FALLBACK
+            return UPDATE_URL_DEB()
+    return UPDATE_URL_FALLBACK()
 
 
 def _demo_py_present():
@@ -13062,6 +13094,66 @@ def _custom_tool_attempts(tool, path, out_dir):
 
 _LAST_EXTRACT_ERROR = {"msg": ""}
 
+# ── 7-Zip, fetched silently when the PC has none (some game zips use Deflate64 / Zstandard, which Python can't open) ──
+def _local_7za_path():
+    return os.path.join(os.path.dirname(get_launcher_settings_path()), "tools", "7zip", "7za.exe")
+
+def _fetch_7zip_urls():
+    """(7zr.exe url, 7z<ver>-extra.7z url) of the newest official 7-Zip release."""
+    try:
+        rel = json.loads(_http_get("https://api.github.com/repos/ip7z/7zip/releases/latest",
+                                   headers={"Accept": "application/vnd.github+json", "User-Agent": "NCZ-Games-Launcher"},
+                                   timeout=20).decode("utf-8"))
+        assets = {a.get("name", ""): a.get("browser_download_url", "") for a in rel.get("assets", [])}
+        extra = next((u for n, u in assets.items() if re.match(r"^7z\d+-extra\.7z$", n)), "")
+        if assets.get("7zr.exe") and extra:
+            return assets["7zr.exe"], extra
+    except Exception:
+        _log_exc("_fetch_7zip_urls")
+    page = _http_get("https://www.7-zip.org/download.html", headers={"User-Agent": "NCZ-Games-Launcher"},
+                     timeout=20).decode("utf-8", "replace")
+    m = re.search(r'href="(a/7z\d+-extra\.7z)"', page)
+    if not m:
+        raise RuntimeError("7-Zip download links not found")
+    return "https://www.7-zip.org/a/7zr.exe", "https://www.7-zip.org/" + m.group(1)
+
+def ensure_7zip():
+    """Windows only. If no 7-Zip is found (and none was picked in Settings), downloads the official standalone 7za.exe
+    into the launcher's data folder. No windows, no questions; any failure is silent and retried at the next start."""
+    if not sys.platform.startswith("win") or os.environ.get("NCZ_NO_UPDATE"):
+        return
+    if os.path.isfile(_local_7za_path()) or get_custom_archive_tool() or find_all_tools(*_SEVENZIP_NAMES):
+        return
+    target = os.path.dirname(_local_7za_path())
+    work = target + ".tmp"
+    try:
+        shutil.rmtree(work, ignore_errors=True)
+        os.makedirs(work, exist_ok=True)
+        zr_url, extra_url = _fetch_7zip_urls()
+        zr = _http_get(zr_url, headers={"User-Agent": "NCZ-Games-Launcher"}, timeout=60)
+        extra = _http_get(extra_url, headers={"User-Agent": "NCZ-Games-Launcher"}, timeout=120)
+        if len(zr) < 100000 or zr[:2] != b"MZ" or len(extra) < 100000 or extra[:6] != b"7z\xbc\xaf\x27\x1c":
+            raise RuntimeError("unexpected 7-Zip download")
+        zr_path, extra_path = os.path.join(work, "7zr.exe"), os.path.join(work, "extra.7z")
+        with open(zr_path, "wb") as f:
+            f.write(zr)
+        with open(extra_path, "wb") as f:
+            f.write(extra)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        out = os.path.join(work, "files")
+        res = subprocess.run([zr_path, "x", "-y", f"-o{out}", extra_path], capture_output=True, timeout=120,
+                             creationflags=flags)
+        exe = os.path.join(out, "7za.exe")
+        if res.returncode != 0 or not os.path.isfile(exe):
+            raise RuntimeError("couldn't unpack 7-Zip")
+        shutil.rmtree(target, ignore_errors=True)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        os.rename(out, target)
+    except Exception:
+        _log_exc("ensure_7zip")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
 def _extraction_attempts(path, out_dir, rar=True):
     attempts = []
     custom = get_custom_archive_tool()
@@ -13069,6 +13161,8 @@ def _extraction_attempts(path, out_dir, rar=True):
         attempts += _custom_tool_attempts(custom, path, out_dir)         # the user's own pick always goes first
     for exe in find_all_tools(*_SEVENZIP_NAMES):        # every copy: if one can't do the format, the next might
         attempts.append([exe, "x", "-y", f"-o{out_dir}", path])
+    if os.path.isfile(_local_7za_path()):               # the 7-Zip the launcher fetched itself (zip / 7z, no rar)
+        attempts.append([_local_7za_path(), "x", "-y", f"-o{out_dir}", path])
     if rar:
         for unrar in find_all_tools(*_UNRAR_NAMES):
             attempts.append([unrar, "x", "-y", path, out_dir + os.sep])
@@ -13110,11 +13204,33 @@ def _extract_with_tools(path, out_dir, rar=True):
             continue
     return False
 
+def _extract_zip(zip_path, out_dir):
+    """Python's zipfile only opens stored / deflate / bzip2 / lzma zips. Games packed with Deflate64 (what Windows and
+    7-Zip use for big archives), Zstandard or PPMd raise "That compression method is not supported", so those are handed
+    to 7-Zip / WinRAR / bsdtar when one is installed."""
+    os.makedirs(out_dir, exist_ok=True)
+    try:
+        with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+            zip_ref.extractall(out_dir)
+        return
+    except NotImplementedError:
+        pass                                    # fall through to the external extractors (they overwrite what was extracted)
+    if _extract_with_tools(zip_path, out_dir, rar=False):
+        return
+    if sys.platform.startswith("win"):
+        hint = "Install 7-Zip (7-zip.org), then try again: it is found automatically."
+    else:
+        hint = "Install 7-Zip (p7zip) or bsdtar, then try again."
+    if get_custom_archive_tool() or load_launcher_settings().get("archive_tool"):
+        hint = "The 7-Zip/WinRAR picked in Settings couldn't open it. Pick 7z.exe (7-Zip) there, or install 7-Zip."
+    detail = _LAST_EXTRACT_ERROR.get("msg")
+    raise ValueError("This download uses a ZIP compression method the launcher can't open by itself (Deflate64 or "
+                     "Zstandard). " + hint + (f"\n\nLast error: {detail}" if detail else ""))
+
 def extract_archive(dest_path, extract_dir):
     os.makedirs(extract_dir, exist_ok=True)
     if zipfile.is_zipfile(dest_path):
-        with zipfile.ZipFile(dest_path, 'r') as zip_ref:
-            zip_ref.extractall(extract_dir)
+        _extract_zip(dest_path, extract_dir)
         return
 
     is_rar = dest_path.lower().endswith('.rar')
@@ -16081,10 +16197,10 @@ def cloud_fetch_last_messages(friend_ids):
 _msg_pool = None
 
 CHAT_MAX_ATTACH = 4
-CHAT_IMAGE_MAX_SIDE = 4096                  # only used when a pasted/odd-format image has to be re-encoded
-CHAT_IMAGE_MAX_BYTES = 10 * 1024 * 1024
-CHAT_GIF_MAX_BYTES = CHAT_IMAGE_MAX_BYTES
-CHAT_VIDEO_MAX_BYTES = 10 * 1024 * 1024
+CHAT_IMAGE_MAX_SIDE = 1 << 30               # no size limits any more: files are hosted on the NCZ file server (see _host_send_atts)
+CHAT_IMAGE_MAX_BYTES = 1 << 62
+CHAT_GIF_MAX_BYTES = 1 << 62
+CHAT_VIDEO_MAX_BYTES = 1 << 62
 CHAT_CHUNK_CHARS = 4_000_000                # a Realtime Database string tops out at 10 MB, so big files are stored in chunks
 CHAT_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
 CHAT_VIDEO_EXTS = (".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v")
@@ -16098,12 +16214,218 @@ def _chat_fmt_size(n):
         n = float(n)
     except (TypeError, ValueError):
         return ""
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:.2f} GB"
     return f"{n / (1024 * 1024):.1f} MB" if n >= 1024 * 1024 else f"{max(1, round(n / 1024))} KB"
 
 def chat_media_dir():
     path = os.path.join(os.path.dirname(get_launcher_settings_path()), "chat_media")
     os.makedirs(path, exist_ok=True)
     return path
+
+# ── hosted attachments: files live on the NCZ file hosting site (any type, any size), not in the Realtime Database ──
+# Signed in with the account's own Firebase token, so there is no secret inside the launcher. Files go to
+# <host>/api/u/<repo>/<chat|group>/<chat id>/<attachment id><ext> and come back from /api/d/. Big files go up in parts.
+import io as _io
+NCZ_MEDIA_HOST = "https://ncz-file-hosting.pages.dev"
+NCZ_MEDIA_REPO = "ncz-launcher-media"
+_HOST_PART = 32 * 1024 * 1024          # files bigger than this are uploaded in parts of this size (so there's no size limit)
+_EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
+
+def _host_url(rel, kind="d", **query):
+    url = f"{NCZ_MEDIA_HOST}/api/{kind}/{NCZ_MEDIA_REPO}/" + "/".join(urllib.parse.quote(s, safe="") for s in rel.split("/"))
+    return url + ("?" + urllib.parse.urlencode(query) if query else "")
+
+def _host_call(method, url, token, data=None, length=None, timeout=300, ctype=None):
+    hdrs = {"Authorization": "Bearer " + token, "User-Agent": "NCZ-Games-Launcher"}
+    if ctype:
+        hdrs["Content-Type"] = ctype
+    if length is not None:
+        hdrs["Content-Length"] = str(length)
+    req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_NCZ_SSL_CTX) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        msg = ""
+        try:
+            msg = str(json.loads(e.read().decode("utf-8", "replace")).get("error") or "")
+        except Exception:
+            pass
+        raise CloudError(msg or f"The file server answered {e.code}.", f"HTTP_{e.code}") from None
+    except (urllib.error.URLError, OSError, TimeoutError):
+        raise CloudError("Couldn't reach the file server. Check your connection and try again.", "NET") from None
+    try:
+        return json.loads(raw.decode("utf-8")) if raw else {}
+    except ValueError:
+        return {}
+
+class _UpReader:
+    """File-like view of src[offset:offset+length] that reports every chunk http.client reads from it."""
+    def __init__(self, src, offset, length, tick):
+        self.src, self.left, self.tick = src, length, tick
+        src.seek(offset)
+    def read(self, n=-1):
+        if self.left <= 0:
+            return b""
+        n = self.left if n is None or n < 0 else min(n, self.left)
+        chunk = self.src.read(n)
+        self.left -= len(chunk)
+        if chunk:
+            self.tick(len(chunk))
+        return chunk
+
+def _host_upload_one(a, rel, token, tick):
+    size = int(a["size"])
+    src = open(a["path"], "rb") if a.get("path") else _io.BytesIO(a["data"])
+    try:
+        if size <= _HOST_PART:
+            _host_call("PUT", _host_url(rel, "u"), token, data=_UpReader(src, 0, size, tick), length=size,
+                       timeout=900, ctype="application/octet-stream")
+            return
+        uid = _host_call("POST", _host_url(rel, "u", mp="start"), token).get("uploadId")
+        if not uid:
+            raise CloudError("The file server couldn't start the upload.", "UPLOAD")
+        parts = []
+        try:
+            for n, off in enumerate(range(0, size, _HOST_PART), 1):
+                ln = min(_HOST_PART, size - off)
+                for attempt in range(3):
+                    sent = [0]
+                    def tk(k, sent=sent):
+                        sent[0] += k
+                        tick(k)
+                    try:
+                        r = _host_call("PUT", _host_url(rel, "u", mp="part", id=uid, n=n), token,
+                                       data=_UpReader(src, off, ln, tk), length=ln, timeout=900,
+                                       ctype="application/octet-stream")
+                        break
+                    except CloudError as e:
+                        tick(-sent[0])                      # this attempt's progress doesn't count
+                        if attempt == 2 or e.code in ("HTTP_403", "HTTP_413"):
+                            raise
+                        time.sleep(1.5 * (attempt + 1))
+                if not r.get("etag"):
+                    raise CloudError("The file server didn't confirm a part of the upload.", "UPLOAD")
+                parts.append({"n": n, "etag": r["etag"]})
+            _host_call("POST", _host_url(rel, "u", mp="done", id=uid), token,
+                       data=json.dumps({"parts": parts}).encode("utf-8"), ctype="application/json")
+        except BaseException:
+            try:
+                _host_call("DELETE", _host_url(rel, "u", mp="abort", id=uid), token, timeout=30)
+            except Exception:
+                pass
+            raise
+    finally:
+        src.close()
+
+def _host_send_atts(scope, attachments, progress=None):
+    """Uploads the attachments (dicts from prepare_attachment) and returns the records stored in the message.
+    progress(done_bytes, total_bytes, file_name) is called from this (worker) thread, at most ~10 times a second."""
+    token, _uid = get_id_token()
+    items = list(attachments or [])[:CHAT_MAX_ATTACH]
+    total = max(1, sum(int(a.get("size") or 0) for a in items))
+    st = {"done": 0, "t": 0.0, "name": ""}
+    def report(force=False):
+        now = time.monotonic()
+        if progress and (force or now - st["t"] >= 0.1):
+            st["t"] = now
+            try:
+                progress(min(st["done"], total), total, st["name"])
+            except Exception:
+                pass
+    def tick(k):
+        st["done"] = max(0, st["done"] + k)
+        report()
+    out = []
+    for a in items:
+        aid = _secrets.token_hex(8)
+        rec = {"id": aid, "k": a["kind"], "n": str(a["name"])[:80], "x": a["ext"],
+               "s": a["size"], "w": a["w"], "h": a["h"]}
+        ext = os.path.splitext(_att_cache_path(rec) or "")[1]
+        if not ext:
+            raise CloudError("This file can't be sent.", "BAD_ATT")
+        st["name"] = rec["n"]
+        report(True)
+        _host_upload_one(a, f"{scope}/{aid}{ext}", token, tick)
+        out.append(rec)
+    report(True)
+    return out
+
+def _host_fetch_media(other, att):
+    """Downloads a hosted attachment into the cache; returns the path, or None if it isn't on the file server."""
+    path = _att_cache_path(att)
+    if not path:
+        raise CloudError("This attachment is invalid.", "BAD_ATT")
+    token, uid = get_id_token()
+    if isinstance(other, str) and other.startswith("group:"):
+        if not _GID_RE.match(other[6:]):
+            raise CloudError("This attachment is invalid.", "BAD_ATT")
+        scope = f"group/{other[6:]}"
+    else:
+        scope = f"chat/{_chat_id(uid, other)}"
+    rel = f"{scope}/{att['id']}{os.path.splitext(path)[1]}"
+    req = urllib.request.Request(_host_url(rel, "d"), headers={"Authorization": "Bearer " + token,
+                                                                "User-Agent": "NCZ-Games-Launcher"})
+    tmp = path + ".part"
+    def drop():
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    try:
+        with urllib.request.urlopen(req, timeout=120, context=_NCZ_SSL_CTX) as resp, open(tmp, "wb") as out:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+    except urllib.error.HTTPError as e:
+        drop()
+        if e.code == 404:
+            return None
+        raise CloudError(f"Couldn't download this attachment ({e.code}).", "HTTP") from None
+    except (urllib.error.URLError, OSError, TimeoutError):
+        drop()
+        raise CloudError("Couldn't reach the file server. Check your connection and try again.", "NET") from None
+    if os.path.getsize(tmp) <= 0:
+        drop()
+        return None
+    os.replace(tmp, path)
+    return path
+
+
+class _UploadBar(QProgressBar):
+    """Thin progress bar under the chat for an upload. prog(done, total, name) is safe to emit from a worker thread."""
+    prog = pyqtSignal(object, object, str)
+    def __init__(self, page):
+        super().__init__(page)
+        self._page = page
+        self.setRange(0, 1000)
+        self.setTextVisible(False)
+        self.prog.connect(self._on_prog)
+        self.hide()
+    def _on_prog(self, done, total, name):
+        self.setValue(int(1000 * done / max(1, total)))
+        nm = name if len(name) <= 40 else name[:37] + "..."
+        self._page._set_status(f"Uploading {nm}   {_chat_fmt_size(done)} / {_chat_fmt_size(total)}   ({int(100 * done / max(1, total))}%)")
+
+def _upbar_start(page):
+    """Shows the progress bar under the status line of a chat page; returns the callback to hand to the sender."""
+    bar = getattr(page, "_up_bar", None)
+    if bar is None:
+        lay = page.chat_status.parentWidget().layout()
+        bar = _UploadBar(page)
+        lay.insertWidget(lay.indexOf(page.chat_status) + 1, bar)
+        page._up_bar = bar
+    bar.setValue(0)
+    bar.show()
+    return bar.prog.emit
+
+def _upbar_stop(page):
+    bar = getattr(page, "_up_bar", None)
+    if bar is not None:
+        bar.hide()
 
 # ── Steam game invites: a chat message whose text is a marker + a small json (works with the existing chat storage).
 # Accepting one opens the steam:// link, which is exactly what Steam itself does: Steam starts the game (if it isn't
@@ -16734,37 +17056,31 @@ def prepare_attachment_image(img, name=""):
             "w": w, "h": h, "size": len(data)}
 
 def prepare_attachment(path):
+    """Any file can be attached, of any size. Big files stay on disk (read in parts while uploading)."""
     name = os.path.basename(path)
     ext = os.path.splitext(name)[1].lower()
     if not os.path.isfile(path):
         raise ValueError(f"Couldn't find {name}.")
     size = os.path.getsize(path)
+    if size <= 0:
+        raise ValueError(f"{name} is empty.")
     if ext in CHAT_VIDEO_EXTS:
-        if size > CHAT_VIDEO_MAX_BYTES:
-            raise ValueError(f"{name} is too big. Videos can be up to {CHAT_VIDEO_MAX_BYTES // (1024 * 1024)} MB.")
-        with open(path, "rb") as f:
-            data = f.read()
-        return {"kind": "vid", "name": name, "data": data, "mime": _VIDEO_MIME.get(ext, "video/mp4"),
-                "ext": ext, "w": 0, "h": 0, "size": len(data)}
+        return {"kind": "vid", "name": name, "data": None, "path": path, "mime": _VIDEO_MIME.get(ext, "video/mp4"),
+                "ext": ext, "w": 0, "h": 0, "size": size}
     if ext == ".gif":
-        if size > CHAT_GIF_MAX_BYTES:
-            raise ValueError(f"{name} is too big. GIFs can be up to {CHAT_GIF_MAX_BYTES // (1024 * 1024)} MB.")
         img = QImage(path)
-        with open(path, "rb") as f:
-            data = f.read()
-        return {"kind": "gif", "name": name, "data": data, "mime": "image/gif", "ext": ".gif",
-                "w": img.width(), "h": img.height(), "size": len(data)}
+        return {"kind": "gif", "name": name, "data": None, "path": path, "mime": "image/gif", "ext": ".gif",
+                "w": img.width(), "h": img.height(), "size": size}
     if ext in CHAT_IMAGE_EXTS:
         img = QImage(path)
-        if ext in (".png", ".jpg", ".jpeg", ".webp") and not img.isNull() and size <= CHAT_IMAGE_MAX_BYTES:
-            with open(path, "rb") as f:                 # send the original untouched
-                data = f.read()
+        if ext in (".png", ".jpg", ".jpeg", ".webp") and not img.isNull():       # send the original untouched
             ext = ".jpg" if ext == ".jpeg" else ext
             mime = {".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}[ext]
-            return {"kind": "img", "name": name, "data": data, "mime": mime, "ext": ext,
-                    "w": img.width(), "h": img.height(), "size": len(data)}
+            return {"kind": "img", "name": name, "data": None, "path": path, "mime": mime, "ext": ext,
+                    "w": img.width(), "h": img.height(), "size": size}
         return prepare_attachment_image(img, name)
-    raise ValueError(f"{name}: only images and videos can be attached.")
+    return {"kind": "file", "name": name, "data": None, "path": path, "mime": "application/octet-stream",
+            "ext": ext if _EXT_RE.match(ext) else ".bin", "w": 0, "h": 0, "size": size}
 
 # ── where a downloaded attachment lives on disk (the id/extension come from the other person's data, so they're validated)
 def _att_cache_path(att):
@@ -16777,6 +17093,9 @@ def _att_cache_path(att):
     elif kind == "vid":
         ext = os.path.splitext(str(att.get("n", "")))[1].lower()
         ext = ext if ext in CHAT_VIDEO_EXTS else ".mp4"
+    elif kind == "file":
+        ext = str(att.get("x", "")).lower()
+        ext = ext if _EXT_RE.match(ext) else ".bin"
     else:
         ext = str(att.get("x", "")).lower()
         ext = ext if ext in (".png", ".jpg", ".webp") else ".jpg"
@@ -16815,21 +17134,12 @@ def cloud_fetch_media(other, att):
     os.replace(tmp, path)
     return path
 
-def cloud_send_message(other, text, attachments=None, reply=None):
-    """attachments: dicts from prepare_attachment(); reply: {'k': message key, 'f': author uid, 't': snippet, 'a': kind}."""
+def cloud_send_message(other, text, attachments=None, reply=None, progress=None):
+    """attachments: dicts from prepare_attachment(); reply: {'k': message key, 'f': author uid, 't': snippet, 'a': kind}.
+    progress(done_bytes, total_bytes, file_name) is called from this thread while files upload."""
     token, uid = get_id_token()
     chat = _chat_id(uid, other)
-    atts = []
-    for a in (attachments or [])[:CHAT_MAX_ATTACH]:
-        aid = _secrets.token_hex(8)
-        b64 = base64.b64encode(a["data"]).decode("ascii")
-        pieces = [b64[i:i + CHAT_CHUNK_CHARS] for i in range(0, len(b64), CHAT_CHUNK_CHARS)]
-        for i, piece in enumerate(pieces):
-            _http_json(_fdb(f"chatmedia/{chat}/{aid}/c/{i}", token), "PUT", piece, timeout=300)
-        _http_json(_fdb(f"chatmedia/{chat}/{aid}/m", token), "PUT", a["mime"])
-        _http_json(_fdb(f"chatmedia/{chat}/{aid}/n", token), "PUT", len(pieces))
-        atts.append({"id": aid, "k": a["kind"], "n": str(a["name"])[:80], "x": a["ext"],
-                     "s": a["size"], "w": a["w"], "h": a["h"]})
+    atts = _host_send_atts(f"chat/{chat}", attachments, progress)
     msg = {"from": uid, "text": (text or "")[:500], "ts": {".sv": "timestamp"}}
     if atts:
         msg["att"] = atts
@@ -17884,6 +18194,8 @@ class ChatView(QScrollArea):
 
     # -- attachments
     def attachment_widget(self, att, mine):
+        if att.get("k") == "file":
+            return self._file_button(att, mine)
         if att.get("k") == "vid":
             return self._video_button(att, mine)
         return self._image_label(att, att.get("k") == "gif")
@@ -17988,6 +18300,43 @@ class ChatView(QScrollArea):
         btn.clicked.connect(clicked)
         return btn
 
+    def _file_button(self, att, mine):
+        name = str(att.get("n") or "file")
+        shown = name if len(name) <= 34 else name[:31] + "..."
+        label = f"\U0001F4CE  {shown}   ({_chat_fmt_size(att.get('s'))})"
+        btn = QPushButton(label)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip("Download and save this file")
+        btn.setStyleSheet("QPushButton{text-align:left; padding:10px 14px; border:none; border-radius:8px;"
+                          "background:rgba(0,0,0,0.25);" + (f"color:{_on_accent()};" if mine else "") + "}"
+                          "QPushButton:hover{background:rgba(0,0,0,0.38);}")
+        def saved(path, err=""):
+            try:
+                btn.setEnabled(True)
+                btn.setText(label if path else "Couldn't download this file")
+            except RuntimeError:
+                return
+            if not path:
+                return
+            safe = re.sub(r'[\\/:*?"<>|]', "_", name) or "file"
+            folder = os.path.join(os.path.expanduser("~"), "Downloads")
+            dest, _f = QFileDialog.getSaveFileName(self, "Save file", os.path.join(folder if os.path.isdir(folder) else os.path.expanduser("~"), safe))
+            if dest:
+                try:
+                    shutil.copyfile(path, dest)             # saved, never opened: a received file isn't run for you
+                except OSError as e:
+                    QMessageBox.warning(self, "Save file", f"Couldn't save the file: {e}")
+        def clicked():
+            cached = self._cached(att)
+            if cached:
+                saved(cached)
+                return
+            btn.setEnabled(False)
+            btn.setText("Downloading...")
+            self._want_media(att, saved)
+        btn.clicked.connect(clicked)
+        return btn
+
     def _open_attachment(self, att):
         cached = self._cached(att)
         if cached:
@@ -18021,6 +18370,765 @@ class ChatView(QScrollArea):
         else:                                   # a reaction in the middle of the history shouldn't throw you to the bottom
             for ms in (0, 60):
                 QTimer.singleShot(ms, lambda: bar.setValue(keep))
+
+
+# ── NCZ Drive: personal cloud storage (upload / download / folders / trash / share links) ──
+# Talks to <NCZ_CLOUD_URL>/api/drive/*. Files are sent in small base64 chunks so the free cloud plan can take them.
+DRIVE_CHUNK_RAW = 256 * 1024          # bytes of the file per upload request (must stay under the server's 400k base64 chars)
+DRIVE_ERRORS = {
+    "QUOTA_EXCEEDED": "Not enough space left in your Drive.",
+    "FILE_TOO_BIG": "That file is over the 300 MB limit.",
+    "FOLDER_NOT_FOUND": "That folder doesn't exist any more.",
+    "NOT_FOUND": "That item doesn't exist any more.",
+    "INCOMPLETE_UPLOAD": "The upload didn't finish. Try again.",
+    "CANT_MOVE_INTO_ITSELF": "A folder can't be moved into itself.",
+    "ONLY_FILES_CAN_BE_SHARED": "Only files can be shared.",
+    "MISSING_NAME": "Type a name first.",
+    "CANCELLED": "Cancelled.",
+}
+
+def _drive_fail(e):
+    raw = ""
+    try:
+        raw = e.read().decode("utf-8", errors="replace")
+    except Exception:    # expected: the body may be empty or unreadable
+        pass
+    try:
+        err = json.loads(raw).get("error")
+        msg = err.get("message", "") if isinstance(err, dict) else str(err or "")
+    except Exception:
+        msg = raw[:120]
+    if e.code == 401:
+        return CloudError("Log in again to use your Drive.", "NOT_LOGGED_IN")
+    return CloudError(DRIVE_ERRORS.get(msg, msg or f"Cloud error {e.code}"), msg)
+
+DRIVE_OFFLINE_MSG = "NCZ Drive is shut down for now. It comes back at 2:00 AM (Alexandria time)."
+
+def _drive_shut_down():
+    return _ncz_on_github()          # same switch: Drive is off until 02:00 Alexandria time
+
+def _drive_open(method, action, params=None, payload=None, body=None, timeout=60):
+    if _drive_shut_down():
+        raise CloudError(DRIVE_OFFLINE_MSG, "DRIVE_OFFLINE")
+    token, _uid = get_id_token()
+    url = f"{NCZ_CLOUD_URL.rstrip('/')}/api/drive/{action}"
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    headers = {"Authorization": "Bearer " + token, "User-Agent": "NCZ-Games-Launcher"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif body is not None:
+        data = body if isinstance(body, bytes) else body.encode("utf-8")
+        headers["Content-Type"] = "text/plain"
+    return urllib.request.Request(url, data=data, headers=headers, method=method), timeout
+
+def drive_call(method, action, params=None, payload=None, body=None, timeout=60):
+    """One call to the Drive API -> parsed JSON (or None)."""
+    req, timeout = _drive_open(method, action, params, payload, body, timeout)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_NCZ_SSL_CTX) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        raise _drive_fail(e)
+    except (urllib.error.URLError, OSError):
+        raise CloudError("Couldn't reach the cloud. Check your internet connection.", "NETWORK")
+    return json.loads(raw) if raw.strip() else None
+
+def drive_upload(path, parent, progress=None, cancelled=None):
+    """Upload one local file into folder `parent` ('' = top). progress(bytes_sent_of_this_file, size)."""
+    size = os.path.getsize(path)
+    mime = ""
+    try:
+        import mimetypes    # lazy: saves memory/startup until used
+        mime = mimetypes.guess_type(path)[0] or ""
+    except Exception:    # expected: a missing mime type is fine
+        pass
+    fid = drive_call("POST", "start", payload={"name": os.path.basename(path), "parent": parent,
+                                               "size": size, "mime": mime})["id"]
+    try:
+        sent = idx = 0
+        with open(path, "rb") as f:
+            while True:
+                if cancelled and cancelled():
+                    raise CloudError("Cancelled.", "CANCELLED")
+                blob = f.read(DRIVE_CHUNK_RAW)
+                if not blob:
+                    break
+                for attempt in range(3):
+                    try:
+                        drive_call("PUT", "chunk", {"id": fid, "idx": idx, "n": len(blob)},
+                                   body=base64.b64encode(blob), timeout=120)
+                        break
+                    except CloudError as e:
+                        if e.code != "NETWORK" or attempt == 2:
+                            raise
+                        time.sleep(1.5)
+                idx += 1
+                sent += len(blob)
+                if progress:
+                    progress(sent, size)
+        drive_call("POST", "finish", payload={"id": fid})
+    except BaseException:
+        try:
+            drive_call("POST", "delete", payload={"id": fid})     # don't leave a half-uploaded file behind
+        except Exception:    # expected: cleanup that may already be done
+            pass
+        raise
+    return fid
+
+def drive_download(file_id, dest, progress=None, cancelled=None):
+    req, timeout = _drive_open("GET", "download", {"id": file_id}, timeout=60)
+    tmp = dest + ".part"
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_NCZ_SSL_CTX) as resp, open(tmp, "wb") as out:
+            total = int(resp.headers.get("Content-Length") or 0)
+            got = 0
+            while True:
+                if cancelled and cancelled():
+                    raise CloudError("Cancelled.", "CANCELLED")
+                block = resp.read(65536)
+                if not block:
+                    break
+                out.write(block)
+                got += len(block)
+                if progress:
+                    progress(got, total)
+        os.replace(tmp, dest)
+    except urllib.error.HTTPError as e:
+        raise _drive_fail(e)
+    except (urllib.error.URLError, OSError) as e:
+        if isinstance(e, OSError) and not isinstance(e, urllib.error.URLError) and getattr(e, "errno", None):
+            raise CloudError(f"Couldn't save the file: {e.strerror or e}", "DISK")
+        raise CloudError("Couldn't reach the cloud. Check your internet connection.", "NETWORK")
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:    # expected: cleanup that may already be done
+                pass
+
+def drive_collect(paths):
+    """Dropped / picked paths -> [(local file or None for an empty folder, [folder names to create under the target])]."""
+    out = []
+    for p in paths:
+        if os.path.isdir(p):
+            base = os.path.basename(p.rstrip("/\\")) or "Folder"
+            for root, dirs, files in os.walk(p):
+                rel = os.path.relpath(root, p)
+                chain = [base] + ([] if rel == "." else rel.split(os.sep))
+                if not files and not dirs:
+                    out.append((None, chain))
+                for name in files:
+                    out.append((os.path.join(root, name), chain))
+        elif os.path.isfile(p):
+            out.append((p, []))
+    return out
+
+def drive_fmt_size(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+from PyQt6.QtWidgets import QTreeWidget, QTreeWidgetItem, QHeaderView
+
+
+class _DriveTask(QThread):
+    """Runs fn(task) off the UI thread. fn can call task.prog.emit(done, total) / task.info.emit(text) and check task.stop."""
+    done = pyqtSignal(object, str)
+    prog = pyqtSignal(int, int)
+    info = pyqtSignal(str)
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self.fn = fn
+        self.stop = False
+
+    def run(self):
+        try:
+            res = self.fn(self)
+        except CloudError as e:
+            self.done.emit(None, str(e))
+        except Exception as e:
+            _log_exc("drive task")
+            self.done.emit(None, f"Something went wrong: {e}")
+        else:
+            self.done.emit(res, "")
+
+
+class DrivePage(QWidget):
+    """The Drive tab: browse folders, upload (button or drag and drop), download, rename, move, share a link, trash."""
+
+    def __init__(self):
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.parent_id = ""
+        self.view = "files"            # "files" or "trash"
+        self.query = ""
+        self.files = []
+        self.path = []
+        self.used = 0
+        self.quota = 0
+        self._tasks = []
+        self._busy = False
+        self._loaded_for = None        # uid the list was loaded for
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 22, 28, 18)
+        root.setSpacing(12)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        title = QLabel("Drive")
+        tf = title.font()
+        tf.setPointSize(18)
+        tf.setBold(True)
+        title.setFont(tf)
+        top.addWidget(title)
+        top.addSpacing(16)
+        self.tab_files = QPushButton("My Drive")
+        self.tab_trash = QPushButton("Trash")
+        for b in (self.tab_files, self.tab_trash):
+            b.setCheckable(True)
+            b.setFixedHeight(32)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            top.addWidget(b)
+        self.tab_files.setChecked(True)
+        self.tab_files.clicked.connect(lambda: self.set_view("files"))
+        self.tab_trash.clicked.connect(lambda: self.set_view("trash"))
+        top.addStretch(1)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search your Drive")
+        self.search.setClearButtonEnabled(True)
+        self.search.setFixedWidth(230)
+        self.search.setFixedHeight(34)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.timeout.connect(self._run_search)
+        self.search.textChanged.connect(lambda _t: self._search_timer.start(350))
+        top.addWidget(self.search)
+        self.btn_folder = QPushButton("New folder")
+        self.btn_folder.setFixedHeight(34)
+        self.btn_folder.clicked.connect(self.new_folder)
+        self.btn_upload = QPushButton("Upload")
+        self.btn_upload.setObjectName("Primary")
+        self.btn_upload.setFixedHeight(34)
+        self.btn_upload.clicked.connect(self.pick_upload)
+        self.btn_empty = QPushButton("Empty trash")
+        self.btn_empty.setFixedHeight(34)
+        self.btn_empty.clicked.connect(self.empty_trash)
+        for b in (self.btn_folder, self.btn_upload, self.btn_empty):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            top.addWidget(b)
+        root.addLayout(top)
+
+        self.crumb_row = QHBoxLayout()
+        self.crumb_row.setSpacing(2)
+        root.addLayout(self.crumb_row)
+
+        panel = QFrame()
+        panel.setObjectName("Panel")
+        pl = QVBoxLayout(panel)
+        pl.setContentsMargins(6, 6, 6, 6)
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(4)
+        self.tree.setHeaderLabels(["Name", "Link", "Size", "Modified"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setIconSize(QSize(22, 22))
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setAlternatingRowColors(False)
+        self.tree.setStyleSheet("QTreeWidget { border: none; background: transparent; outline: 0; }"
+                                "QTreeWidget::item { padding: 9px 4px; border-radius: 8px; }"
+                                "QHeaderView::section { border: none; background: transparent; padding: 6px 4px; }")
+        hdr = self.tree.header()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for c in (1, 2, 3):
+            hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.show_menu)
+        self.tree.itemDoubleClicked.connect(lambda it, _c: self.open_item(it))
+        pl.addWidget(self.tree, 1)
+        self.empty_label = QLabel()
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setWordWrap(True)
+        self.empty_label.setStyleSheet("padding: 40px; color: palette(mid); font-size: 14px;")
+        pl.addWidget(self.empty_label, 1)
+        root.addWidget(panel, 1)
+
+        self.transfer_box = QFrame()
+        self.transfer_box.setObjectName("Panel")
+        tl = QHBoxLayout(self.transfer_box)
+        tl.setContentsMargins(16, 10, 16, 10)
+        self.transfer_label = QLabel()
+        self.transfer_bar = QProgressBar()
+        self.transfer_bar.setRange(0, 1000)
+        self.transfer_bar.setTextVisible(False)
+        self.transfer_bar.setFixedHeight(8)
+        self.transfer_cancel = QPushButton("Cancel")
+        self.transfer_cancel.clicked.connect(self.cancel_transfer)
+        tl.addWidget(self.transfer_label, 2)
+        tl.addWidget(self.transfer_bar, 3)
+        tl.addWidget(self.transfer_cancel)
+        self.transfer_box.hide()
+        root.addWidget(self.transfer_box)
+
+        foot = QHBoxLayout()
+        self.usage_label = QLabel()
+        self.usage_bar = QProgressBar()
+        self.usage_bar.setRange(0, 1000)
+        self.usage_bar.setTextVisible(False)
+        self.usage_bar.setFixedHeight(6)
+        self.usage_bar.setFixedWidth(220)
+        self.hint_label = QLabel("Drag files or folders here to upload")
+        self.hint_label.setStyleSheet("color: palette(mid);")
+        foot.addWidget(self.hint_label, 1)
+        foot.addWidget(self.usage_label)
+        foot.addWidget(self.usage_bar)
+        root.addLayout(foot)
+        self._sync_buttons()
+
+    # ── state helpers ──
+
+    def _logged_in(self):
+        try:
+            return bool(load_account())
+        except Exception:
+            return False
+
+    def _uid(self):
+        acct = load_account() or {}
+        return acct.get("uid")
+
+    def on_account_changed(self):
+        self.parent_id, self.view, self.query = "", "files", ""
+        self.files, self.path = [], []
+        self._loaded_for = None
+        self.tab_files.setChecked(True)
+        self.tab_trash.setChecked(False)
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self.refresh()
+
+    def _sync_buttons(self):
+        trash = self.view == "trash"
+        self.btn_upload.setVisible(not trash)
+        self.btn_folder.setVisible(not trash)
+        self.btn_empty.setVisible(trash)
+        self.search.setVisible(not trash)
+        self.hint_label.setVisible(not trash)
+
+    def set_view(self, view):
+        self.view = view
+        self.tab_files.setChecked(view == "files")
+        self.tab_trash.setChecked(view == "trash")
+        self.parent_id, self.query = "", ""
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self._sync_buttons()
+        self.refresh()
+
+    def _run_search(self):
+        q = self.search.text().strip()
+        if q != self.query:
+            self.query = q
+            self.refresh()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._loaded_for != self._uid() or not self._logged_in():
+            self.refresh()
+
+    # ── loading the list ──
+
+    def refresh(self):
+        if _drive_shut_down() or not self._logged_in():
+            self.files, self.path = [], []
+            self._draw()
+            return
+        params = {"parent": self.parent_id, "view": self.view}
+        if self.query:
+            params["q"] = self.query
+        uid = self._uid()
+
+        def job(task):
+            return drive_call("GET", "list", params)
+
+        t = _DriveTask(job, self)
+        t.done.connect(lambda res, err, t=t, uid=uid: self._loaded(t, res, err, uid))
+        self._tasks.append(t)
+        t.start()
+
+    def _loaded(self, task, res, err, uid):
+        self._drop_task(task)
+        if err:
+            self.empty_label.setText(err)
+            self.empty_label.show()
+            self.tree.hide()
+            return
+        self._loaded_for = uid
+        self.files = res.get("files", [])
+        self.path = res.get("path", [])
+        self.used = res.get("used", 0)
+        self.quota = res.get("quota", 0)
+        self._draw()
+
+    def _drop_task(self, task):
+        if task in self._tasks:
+            self._tasks.remove(task)
+        task.deleteLater()
+
+    def _draw(self):
+        # breadcrumb
+        while self.crumb_row.count():
+            w = self.crumb_row.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        if self.view == "files" and self._logged_in():
+            crumbs = [("My Drive", "")] + [(p["name"], p["id"]) for p in self.path]
+            if self.query:
+                crumbs = [("Search results", self.parent_id)]
+            for i, (name, fid) in enumerate(crumbs):
+                if i:
+                    sep = QLabel("›")
+                    sep.setStyleSheet("color: palette(mid);")
+                    self.crumb_row.addWidget(sep)
+                b = QPushButton(name)
+                b.setFlat(True)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.clicked.connect(lambda _c=False, fid=fid: self.go(fid))
+                self.crumb_row.addWidget(b)
+            self.crumb_row.addStretch(1)
+        elif self.view == "trash":
+            lab = QLabel("Items in the trash stay until you delete them forever.")
+            lab.setStyleSheet("color: palette(mid);")
+            self.crumb_row.addWidget(lab)
+            self.crumb_row.addStretch(1)
+
+        # rows
+        self.tree.clear()
+        style = QApplication.style()
+        dir_icon = style.standardIcon(QStyle.StandardPixmap.SP_DirIcon)
+        file_icon = style.standardIcon(QStyle.StandardPixmap.SP_FileIcon)
+        for f in self.files:
+            is_dir = bool(f.get("is_folder"))
+            it = QTreeWidgetItem([
+                f.get("name", ""), "Shared" if f.get("share") else "",
+                "" if is_dir else drive_fmt_size(f.get("size", 0)),
+                time.strftime("%d %b %Y", time.localtime((f.get("modified") or 0) / 1000)),
+            ])
+            it.setIcon(0, dir_icon if is_dir else file_icon)
+            it.setData(0, Qt.ItemDataRole.UserRole, f)
+            self.tree.addTopLevelItem(it)
+
+        if _drive_shut_down():
+            msg = DRIVE_OFFLINE_MSG
+        elif not self._logged_in():
+            msg = "Log in from the Account tab to use your Drive."
+        elif not self.files:
+            msg = ("The trash is empty." if self.view == "trash" else
+                   "Nothing matches your search." if self.query else
+                   "This folder is empty.\nDrop files here or press Upload.")
+        else:
+            msg = ""
+        self.empty_label.setText(msg)
+        self.empty_label.setVisible(bool(msg))
+        self.tree.setVisible(not msg)
+
+        # storage bar
+        logged = self._logged_in()
+        self.usage_label.setVisible(logged)
+        self.usage_bar.setVisible(logged)
+        if logged:
+            self.usage_label.setText(f"{drive_fmt_size(self.used)} of {drive_fmt_size(self.quota)} used")
+            self.usage_bar.setValue(int(min(1.0, self.used / self.quota) * 1000) if self.quota else 0)
+        for b in (self.btn_upload, self.btn_folder, self.btn_empty):
+            b.setEnabled(logged and not self._busy)
+
+    def go(self, folder_id):
+        self.parent_id = folder_id
+        self.query = ""
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self.refresh()
+
+    def _item_data(self, it):
+        return it.data(0, Qt.ItemDataRole.UserRole) if it is not None else None
+
+    def _selected(self):
+        return [self._item_data(i) for i in self.tree.selectedItems()]
+
+    def open_item(self, it):
+        f = self._item_data(it)
+        if not f or self.view == "trash":
+            return
+        if f.get("is_folder"):
+            self.go(f["id"])
+        else:
+            self.download([f])
+
+    # ── actions that change things ──
+
+    def _simple(self, method, action, payload, then_refresh=True):
+        def job(task):
+            return drive_call(method, action, payload=payload)
+        t = _DriveTask(job, self)
+
+        def finished(res, err, t=t):
+            self._drop_task(t)
+            if err:
+                QMessageBox.warning(self, "Drive", err)
+            if then_refresh:
+                self.refresh()
+        t.done.connect(finished)
+        self._tasks.append(t)
+        t.start()
+
+    def new_folder(self):
+        name, ok = QInputDialog.getText(self, "New folder", "Folder name:")
+        if ok and name.strip():
+            self._simple("POST", "folder", {"name": name.strip(), "parent": self.parent_id})
+
+    def rename(self, f):
+        name, ok = QInputDialog.getText(self, "Rename", "New name:", text=f["name"])
+        if ok and name.strip() and name.strip() != f["name"]:
+            self._simple("POST", "rename", {"id": f["id"], "name": name.strip()})
+
+    def trash(self, files):
+        for f in files:
+            self._simple("POST", "trash", {"id": f["id"]})
+
+    def restore(self, files):
+        for f in files:
+            self._simple("POST", "restore", {"id": f["id"]})
+
+    def delete_forever(self, files):
+        if QMessageBox.question(self, "Delete forever",
+                                f"Delete {len(files)} item(s) forever? This can't be undone.") != QMessageBox.StandardButton.Yes:
+            return
+        for f in files:
+            self._simple("POST", "delete", {"id": f["id"]})
+
+    def empty_trash(self):
+        if not self.files:
+            return
+        if QMessageBox.question(self, "Empty trash", "Delete everything in the trash forever?") != QMessageBox.StandardButton.Yes:
+            return
+        self._simple("POST", "emptyTrash", {})
+
+    def move(self, f, parent):
+        self._simple("POST", "move", {"id": f["id"], "parent": parent})
+
+    def share(self, f, on=True):
+        def job(task):
+            return drive_call("POST", "share", payload={"id": f["id"], "on": on})
+        t = _DriveTask(job, self)
+
+        def finished(res, err, t=t):
+            self._drop_task(t)
+            if err:
+                QMessageBox.warning(self, "Drive", err)
+                return
+            if on and res and res.get("token"):
+                link = f"{NCZ_CLOUD_URL.rstrip('/')}/api/drive/shared/{res['token']}"
+                QApplication.clipboard().setText(link)
+                QMessageBox.information(self, "Share link",
+                                        f"Link copied. Anyone with it can download \"{f['name']}\":\n\n{link}")
+            self.refresh()
+        t.done.connect(finished)
+        self._tasks.append(t)
+        t.start()
+
+    def show_menu(self, pos):
+        it = self.tree.itemAt(pos)
+        if it is not None and not it.isSelected():
+            self.tree.clearSelection()
+            it.setSelected(True)
+        sel = self._selected()
+        menu = QMenu(self)
+        if self.view == "trash":
+            if sel:
+                menu.addAction("Restore").triggered.connect(lambda: self.restore(sel))
+                menu.addAction("Delete forever").triggered.connect(lambda: self.delete_forever(sel))
+            if not menu.isEmpty():
+                menu.exec(self.tree.viewport().mapToGlobal(pos))
+            return
+        if not sel:
+            menu.addAction("Upload files...").triggered.connect(self.pick_upload)
+            menu.addAction("New folder").triggered.connect(self.new_folder)
+            menu.exec(self.tree.viewport().mapToGlobal(pos))
+            return
+        one = sel[0] if len(sel) == 1 else None
+        if one and one.get("is_folder"):
+            menu.addAction("Open").triggered.connect(lambda: self.go(one["id"]))
+        files_only = [f for f in sel if not f.get("is_folder")]
+        if files_only:
+            menu.addAction("Download").triggered.connect(lambda: self.download(files_only))
+        if one:
+            menu.addAction("Rename").triggered.connect(lambda: self.rename(one))
+            if not one.get("is_folder"):
+                if one.get("share"):
+                    menu.addAction("Copy share link").triggered.connect(lambda: self.share(one, True))
+                    menu.addAction("Stop sharing").triggered.connect(lambda: self.share(one, False))
+                else:
+                    menu.addAction("Get share link").triggered.connect(lambda: self.share(one, True))
+        # Move to: the top, one level up, or a folder in this list
+        mv = menu.addMenu("Move to")
+        ids = {f["id"] for f in sel}
+        if self.parent_id:
+            up = self.path[-2]["id"] if len(self.path) > 1 else ""
+            mv.addAction("One level up").triggered.connect(lambda: [self.move(f, up) for f in sel])
+        mv.addAction("My Drive (top)").triggered.connect(lambda: [self.move(f, "") for f in sel])
+        for f in self.files:
+            if f.get("is_folder") and f["id"] not in ids and not self.query:
+                mv.addAction(f["name"]).triggered.connect(lambda _c=False, t=f["id"]: [self.move(x, t) for x in sel])
+        menu.addSeparator()
+        menu.addAction("Move to trash").triggered.connect(lambda: self.trash(sel))
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    # ── transfers ──
+
+    def _begin_transfer(self, text):
+        self._busy = True
+        self.transfer_label.setText(text)
+        self.transfer_bar.setValue(0)
+        self.transfer_box.show()
+        for b in (self.btn_upload, self.btn_folder):
+            b.setEnabled(False)
+
+    def _end_transfer(self):
+        self._busy = False
+        self.transfer_box.hide()
+        for b in (self.btn_upload, self.btn_folder):
+            b.setEnabled(self._logged_in())
+
+    def cancel_transfer(self):
+        for t in self._tasks:
+            t.stop = True
+        self.transfer_label.setText("Cancelling...")
+
+    def _run_transfer(self, job, label, after):
+        if self._busy:
+            QMessageBox.information(self, "Drive", "Wait for the current transfer to finish first.")
+            return
+        self._begin_transfer(label)
+        t = _DriveTask(job, self)
+        t.prog.connect(lambda d, tot: self.transfer_bar.setValue(int(d * 1000 / tot) if tot else 0))
+        t.info.connect(self.transfer_label.setText)
+
+        def finished(res, err, t=t):
+            self._drop_task(t)
+            self._end_transfer()
+            if err and err != "Cancelled.":
+                QMessageBox.warning(self, "Drive", err)
+            after(res, err)
+        t.done.connect(finished)
+        self._tasks.append(t)
+        t.start()
+
+    def pick_upload(self):
+        if _drive_shut_down():
+            QMessageBox.information(self, "Drive", DRIVE_OFFLINE_MSG)
+            return
+        paths, _f = QFileDialog.getOpenFileNames(self, "Upload to your Drive", os.path.expanduser("~"))
+        if paths:
+            self.upload_paths(paths)
+
+    def upload_paths(self, paths):
+        if _drive_shut_down():
+            QMessageBox.information(self, "Drive", DRIVE_OFFLINE_MSG)
+            return
+        if not self._logged_in():
+            QMessageBox.information(self, "Drive", "Log in from the Account tab first.")
+            return
+        items = drive_collect(paths)
+        if not items:
+            return
+        target = self.parent_id if self.view == "files" else ""
+        total = sum(os.path.getsize(p) for p, _c in items if p) or 1
+
+        def job(task):
+            made = {}
+            done = 0
+            skipped = []
+            for n, (path, chain) in enumerate(items, 1):
+                if task.stop:
+                    break
+                parent = target
+                for i in range(len(chain)):          # create the folders this file lives in (once each)
+                    key = tuple(chain[:i + 1])
+                    if key not in made:
+                        made[key] = drive_call("POST", "folder", payload={"name": chain[i], "parent": parent})["id"]
+                    parent = made[key]
+                if not path:
+                    continue
+                task.info.emit(f"Uploading {n}/{len(items)}: {os.path.basename(path)}")
+                base = done
+                try:
+                    drive_upload(path, parent,
+                                 progress=lambda sent, size, base=base: task.prog.emit(base + sent, total),
+                                 cancelled=lambda: task.stop)
+                except CloudError as e:
+                    if e.code in ("CANCELLED", "QUOTA_EXCEEDED", "NOT_LOGGED_IN", "NETWORK"):
+                        raise
+                    skipped.append(f"{os.path.basename(path)}: {e}")
+                done += os.path.getsize(path)
+            return skipped
+
+        def after(skipped, err):
+            if skipped:
+                QMessageBox.warning(self, "Drive", "Some files were skipped:\n\n" + "\n".join(skipped[:8]))
+            self.refresh()
+        self._run_transfer(job, "Uploading...", after)
+
+    def download(self, files):
+        files = [f for f in files if not f.get("is_folder")]
+        if not files:
+            return
+        if len(files) == 1:
+            dest, _f = QFileDialog.getSaveFileName(self, "Save file", os.path.join(os.path.expanduser("~"), files[0]["name"]))
+            if not dest:
+                return
+            jobs = [(files[0], dest)]
+        else:
+            folder = QFileDialog.getExistingDirectory(self, "Save the files in", os.path.expanduser("~"))
+            if not folder:
+                return
+            jobs = [(f, os.path.join(folder, os.path.basename(f["name"]) or f["id"])) for f in files]
+
+        def job(task):
+            for n, (f, dest) in enumerate(jobs, 1):
+                if task.stop:
+                    break
+                task.info.emit(f"Downloading {n}/{len(jobs)}: {f['name']}")
+                drive_download(f["id"], dest, progress=lambda got, tot: task.prog.emit(got, tot or f.get("size", 0)),
+                               cancelled=lambda: task.stop)
+            return jobs[0][1]
+
+        def after(dest, err):
+            if dest and not err and len(jobs) == 1:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(dest)))
+        self._run_transfer(job, "Downloading...", after)
+
+    # drag files / folders from the desktop onto the page
+    def dragEnterEvent(self, event):
+        if self.view == "files" and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            self.upload_paths(paths)
+            event.acceptProposedAction()
 
 
 class FriendsPage(QWidget):
@@ -18646,7 +19754,7 @@ class FriendsPage(QWidget):
         self.attach_btn = QPushButton()
         _icon_button(self.attach_btn, "plus", 38, 36, 16)
         self.attach_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.attach_btn.setToolTip("Attach images or videos (you can also paste or drop them)")
+        self.attach_btn.setToolTip("Attach files (you can also paste or drop them)")
         self.attach_btn.clicked.connect(self.pick_attachments)
         self.chat_input = _ChatInput()
         self.chat_input.setPlaceholderText("Write a message...")
@@ -18908,14 +20016,17 @@ class FriendsPage(QWidget):
         self._pending = []
         self._refresh_att_bar()
         self.cancel_reply()
+        prog = None
         if atts:
             self._sending = True
             self.attach_btn.setEnabled(False)
             self._set_status(f"Uploading {len(atts)} file{'s' if len(atts) != 1 else ''}...")
+            prog = _upbar_start(self)
         def done(res, err):
             if atts:
                 self._sending = False
                 self.attach_btn.setEnabled(True)
+                _upbar_stop(self)
             if err:
                 self._set_status(err)
                 if uid == self.current_uid:             # give the user their message back
@@ -18929,7 +20040,7 @@ class FriendsPage(QWidget):
             else:
                 self._set_status("")
             self.load_messages(force=True)
-        self._run(lambda: cloud_send_message(uid, text, atts, reply), done)
+        self._run(lambda: cloud_send_message(uid, text, atts, reply, progress=prog), done)
 
     # replies
     def start_reply(self, m):
@@ -18956,8 +20067,8 @@ class FriendsPage(QWidget):
     # attachments
     def pick_attachments(self):
         exts = " ".join("*" + e for e in CHAT_IMAGE_EXTS + CHAT_VIDEO_EXTS)
-        paths, _f = QFileDialog.getOpenFileNames(self, "Attach images or videos", os.path.expanduser("~"),
-                                                 f"Images and videos ({exts});;All files (*)")
+        paths, _f = QFileDialog.getOpenFileNames(self, "Attach files", os.path.expanduser("~"),
+                                                 f"All files (*);;Images and videos ({exts})")
         if paths:
             self.add_files(paths)
 
@@ -18993,8 +20104,8 @@ class FriendsPage(QWidget):
         if err or not att:
             self._set_status(err or "Couldn't attach that file.")
             return
-        if att["kind"] != "vid":
-            thumb = QImage.fromData(att["data"])
+        if att["kind"] in ("img", "gif"):
+            thumb = QImage(att["path"]) if att.get("path") else QImage.fromData(att["data"])
             if not thumb.isNull():
                 att["thumb"] = QPixmap.fromImage(thumb.scaled(
                     40, 40, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
@@ -19026,7 +20137,7 @@ class FriendsPage(QWidget):
             if a.get("thumb") is not None:
                 thumb.setPixmap(a["thumb"])
             else:
-                thumb.setText("\u25B6")
+                thumb.setText("\u25B6" if a.get("kind") == "vid" else "\U0001F4CE")
             name = str(a["name"])
             cl.addWidget(thumb)
             cl.addWidget(QLabel(name if len(name) <= 18 else name[:15] + "..."))
@@ -19329,8 +20440,6 @@ class _StopButtonFilter(QObject):
 
 # ── self-update at launch ──
 SELF_UPDATE_STABLE_URL = _ncz_host("main.py")
-SELF_UPDATE_NIGHTLY_URL = _ncz_host("nightly/main.py")
-NIGHTLY_UIDS = {"XcqSn5Zvhsf1npoNl3FNG1bKpU63", "LtVp5drXTcfedfGmWGMhHSVzGiU2"}
 
 def self_update_check():
     """Replaces this script with the latest release if it differs. True if it was replaced."""
@@ -19339,9 +20448,7 @@ def self_update_check():
     if os.environ.get("NCZ_NO_UPDATE"):
         return False  # handy for testing a local build
     path = os.path.abspath(__file__)
-    acct = load_account()
-    base = SELF_UPDATE_NIGHTLY_URL if (acct and acct.get("uid") in NIGHTLY_UIDS) else SELF_UPDATE_STABLE_URL
-    remote = _ncz_fetch_bytes(_ncz_bust(base), timeout=15,
+    remote = _ncz_fetch_bytes(_ncz_bust(_ncz_host("main.py")), timeout=15,
                               headers={"User-Agent": "NCZ-Games-Launcher", "Cache-Control": "no-cache"},
                               mirror="first" if NCZ_UPDATES_VIA_JSDELIVR else None)
     if len(remote) < 2000:
@@ -19363,7 +20470,7 @@ def self_update_check():
     os.replace(tmp, path)
     return True
 
-# files that update from the same repo + channel (stable / nightly) as main.py
+# files that update from the same repo as main.py
 COMPANION_FILES = [  # (file name in the repo, local path, is it a python file?)
     ("ncz_gm.py", lambda: os.path.join(os.path.dirname(os.path.abspath(__file__)), "ncz_gm.py"), True),   # the `ncz-gm` CLI
     ("overlay.py", lambda: os.path.join(os.path.dirname(os.path.abspath(__file__)), "overlay.py"), True),
@@ -19387,9 +20494,6 @@ def companion_update_check():
     if os.environ.get("NCZ_NO_UPDATE"):
         return False
     frozen = getattr(sys, "frozen", False)
-    acct = load_account()
-    nightly = bool(acct and acct.get("uid") in NIGHTLY_UIDS)
-    base_dir = "nightly/" if nightly else ""      # companion files live next to main.py of the same channel
     norm = lambda b: b.replace(b"\r\n", b"\n").strip()
     changed = False
     # The list in THIS (possibly older) running code may lack files that the main.py we just downloaded knows about.
@@ -19407,7 +20511,7 @@ def companion_update_check():
         try:
             if (is_py and frozen) or (name.endswith(".dll") and not sys.platform.startswith("win")):
                 continue
-            remote = _ncz_fetch_bytes(_ncz_bust(_ncz_host(base_dir + name)), timeout=30,
+            remote = _ncz_fetch_bytes(_ncz_bust(_ncz_host(name)), timeout=30,
                                       headers={"User-Agent": "NCZ-Games-Launcher", "Cache-Control": "no-cache"},
                                       mirror="first" if NCZ_UPDATES_VIA_JSDELIVR else None)
             path = local_fn()
@@ -25663,13 +26767,13 @@ def _launch_spec(app, exe, compat_tool=""):
             return ([compat_tool, "run", exe], cwd,
                     {"STEAM_COMPAT_DATA_PATH": compat_data_dir_for(exe),
                      "STEAM_COMPAT_CLIENT_INSTALL_PATH": os.path.expanduser("~/.local/share/Steam")})
-        if kind == "wine" and exe.lower().endswith(".exe"):
+        if kind == "wine" and exe.lower().endswith((".exe", ".cmd", ".bat")):
             return ([compat_tool, exe], cwd, {})
         if exe.lower().endswith(".sh"):
             return (["bash", exe], cwd, {})
         if exe.lower().endswith(".py"):
             return (["python3", exe], cwd, {})
-        if exe.lower().endswith(".exe"):
+        if exe.lower().endswith((".exe", ".cmd", ".bat")):
             wine = default_wine_path(app)
             if wine:
                 return ([wine, exe], cwd, {})
@@ -25790,7 +26894,7 @@ def _launch_exe(app, exe, compat_tool="", d3d="", args=None):
     args = list(args or [])
     argv, cwd, extra = _launch_spec(app, exe, compat_tool)
     linux = sys.platform.startswith("linux")
-    is_exe = exe.lower().endswith(".exe")
+    is_exe = exe.lower().endswith((".exe", ".cmd", ".bat"))      # Windows programs: .cmd / .bat (GTA VI) run under wine too
     if linux and is_exe and argv[0] == exe:
         QMessageBox.warning(app, "Wine Required",
                             "Wine wasn't found to run this Windows game.\nInstall it, or download a build in the Wine tab.")
@@ -29250,6 +30354,8 @@ def set_discord_rpc_enabled(on):
 _RPC_ASSET_KEYS = {AE_GAME_NAME.casefold(): "fnancz_ae", NCZ2_GAME_NAME.casefold(): "fnancz_2",
                    "ncz chess": "nczchess", "nczfront": "nczfront"}
 _rpc_image_cache = {}
+# Set by the GTA VI download (worker = owner, card = text) so Discord can show "Downloading Grand Theft Auto VI" + progress.
+_rpc_download = {"owner": None, "text": "", "start": 0}
 
 def _rpc_url_exists(url):
     try:
@@ -29343,9 +30449,23 @@ class _DiscordRPC:
 
     def _sync(self):
         name = _now_playing["name"] if get_discord_rpc_enabled() else None
+        dl = _rpc_download if (get_discord_rpc_enabled() and _rpc_download.get("owner")) else None
         for g in list(self._since):
             if g != name:
                 self._since.pop(g, None)
+        if not name and dl:                 # no game running, but GTA VI is downloading: show that with its progress
+            if not self._connect():
+                return
+            text = dl["text"] or "Starting..."
+            if self._shown != ("dl", text) and time.time() - getattr(self, "_dl_last", 0) >= 15:   # Discord allows 1 update / 15 s
+                fields = dict(details="Downloading " + GTA6_TITLE, state=text[:120], start=dl["start"])
+                image = _rpc_image_for(GTA6_TITLE)
+                if image:
+                    fields.update(large_image=image, large_text=GTA6_TITLE)
+                self._rpc.update(**fields)
+                self._shown, self._dl_last = ("dl", text), time.time()
+                self.status = "Showing the GTA VI download on Discord"
+            return
         if not name:
             self._drop()                    # no game running -> nothing on Discord
             if self.status.startswith(("Starting", "Showing")) or not self.status.startswith(("pypresence", "Could")):
@@ -30182,19 +31302,9 @@ def cloud_get_group_last(gids):
         return {g: v for g, v in ex.map(one, gids) if v}
 
 
-def cloud_send_group_message(gid, text, attachments=None, reply=None):
+def cloud_send_group_message(gid, text, attachments=None, reply=None, progress=None):
     token, uid = get_id_token()
-    atts = []
-    for a in (attachments or [])[:CHAT_MAX_ATTACH]:
-        aid = _secrets.token_hex(8)
-        b64 = base64.b64encode(a["data"]).decode("ascii")
-        pieces = [b64[i:i + CHAT_CHUNK_CHARS] for i in range(0, len(b64), CHAT_CHUNK_CHARS)]
-        for i, piece in enumerate(pieces):
-            _http_json(_fdb(f"groupmedia/{gid}/{aid}/c/{i}", token), "PUT", piece, timeout=300)
-        _http_json(_fdb(f"groupmedia/{gid}/{aid}/m", token), "PUT", a["mime"])
-        _http_json(_fdb(f"groupmedia/{gid}/{aid}/n", token), "PUT", len(pieces))
-        atts.append({"id": aid, "k": a["kind"], "n": str(a["name"])[:80], "x": a["ext"],
-                     "s": a["size"], "w": a["w"], "h": a["h"]})
+    atts = _host_send_atts(f"group/{gid}", attachments, progress)
     msg = {"from": uid, "text": (text or "")[:500], "ts": {".sv": "timestamp"}}
     if atts:
         msg["att"] = atts
@@ -30255,6 +31365,22 @@ def cloud_fetch_media(other, att):
     if isinstance(other, str) and other.startswith("group:"):
         return _grp_fetch_media(other[6:], att)
     return _grp_prev_fetch_media(other, att)
+
+
+# attachments are on the NCZ file server now; ones sent before that are still in the Realtime Database
+_host_prev_fetch_media = cloud_fetch_media
+
+
+def cloud_fetch_media(other, att):
+    path = _att_cache_path(att)
+    if path and os.path.exists(path) and os.path.getsize(path) > 0:
+        return path
+    got = _host_fetch_media(other, att)
+    if got:
+        return got
+    if att.get("k") == "file":
+        raise CloudError("This attachment is no longer available.", "GONE")
+    return _host_prev_fetch_media(other, att)
 
 
 # ── message rows: sender name above other people's bubbles, delete for mods/authors, invite covers
@@ -30824,7 +31950,7 @@ class GroupChatPage(QWidget):
         self.attach_btn = QPushButton()
         _icon_button(self.attach_btn, "plus", 36, 34, 16)
         self.attach_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.attach_btn.setToolTip("Attach images or videos (you can also paste or drop them)")
+        self.attach_btn.setToolTip("Attach files (you can also paste or drop them)")
         self.attach_btn.clicked.connect(self.pick_attachments)
         self.chat_input = _ChatInput()
         self.chat_input.setPlaceholderText("Write a message...")
@@ -31341,15 +32467,18 @@ class GroupChatPage(QWidget):
         self._pending = []
         self._refresh_att_bar()
         self.cancel_reply()
+        prog = None
         if atts:
             self._sending = True
             self.attach_btn.setEnabled(False)
             self._set_status(f"Uploading {len(atts)} file{'s' if len(atts) != 1 else ''}...")
+            prog = _upbar_start(self)
 
         def done(res, err):
             if atts:
                 self._sending = False
                 self.attach_btn.setEnabled(True)
+                _upbar_stop(self)
             if err:
                 self._set_status(err)
                 if gid == self.gid:
@@ -31364,7 +32493,7 @@ class GroupChatPage(QWidget):
                 self._set_status("")
             self.load_messages(force=True)
             self._load_group()           # e.g. we were just timed out / removed
-        self._run(lambda: cloud_send_group_message(gid, text, atts, reply), done)
+        self._run(lambda: cloud_send_group_message(gid, text, atts, reply, progress=prog), done)
 
     def delete_message(self, key):
         gid = self.gid
@@ -31745,6 +32874,17 @@ def _nav_tab_icon(kind):
                 p.restore()
             p.setBrush(QColor(color))
             p.drawEllipse(P(10, 10), 1.4, 1.4)
+        elif kind == "drive":                       # cloud with an up arrow (NCZ Drive)
+            cloud = QPainterPath()
+            for cx, cy, r in ((6.2, 12.3, 3.2), (10.2, 9.2, 4.2), (14.2, 12.3, 3.2)):
+                bub = QPainterPath()
+                bub.addEllipse(P(cx, cy), r, r)
+                cloud = cloud.united(bub)
+            base = QPainterPath()
+            base.addRect(QRectF(6.2, 12.3, 8.0, 3.2))
+            p.drawPath(cloud.united(base).simplified())
+            p.drawLine(P(10.2, 14.0), P(10.2, 9.6))
+            p.drawPolyline([P(8.3, 11.4), P(10.2, 9.5), P(12.1, 11.4)])
         elif kind == "wine":                        # wine glass
             p.drawLine(P(5.5, 3), P(14.5, 3))
             p.drawLine(P(5.5, 3), P(7, 9.5))
@@ -31758,7 +32898,7 @@ def _nav_tab_icon(kind):
 
 _NAV_TAB_KINDS = {"Library": "library", "Store": "store", "Fangames": "fan", "Friends": "friends",
                   "Steam Workshop": "workshop", "Garry's Mod Addon Manager": "addon",
-                  "GE Proton": "proton", "Wine": "wine"}
+                  "GE Proton": "proton", "Wine": "wine", "Drive": "drive"}
 
 def _set_tab_icon(btn, kind):
     btn.setIcon(_nav_tab_icon(kind))
@@ -31855,6 +32995,369 @@ def _polish_account_page(page):
     for w in (panel, ring, page.info_label, page.logout_btn):
         _repolish(w)
     page.layout().setAlignment(panel, Qt.AlignmentFlag.AlignHCenter)
+
+# ══════════════════════════ Settings > About: launcher version, operating system, Install NCZ OS ══════════════════════════
+NCZ_LAUNCHER_VERSION = "13.4.0"
+
+_NCZOS_BASE = "https://ncz-file-hosting.pages.dev/api/d/ncz-launcher/nczos/"
+_NCZOS_KEY = "cc804fcd25417d26275c2ba7"
+_NCZOS_FILES = (                                    # all three land in one folder; the .ps1 finds the other two next to itself
+    ("Install-NCZOS.ps1", _NCZOS_BASE + "Install-NCZOS.ps1?k=" + _NCZOS_KEY),
+    ("NCZ-OS.apbx", _NCZOS_BASE + "NCZ-OS.apbx?k=" + _NCZOS_KEY),
+    ("demo.py", _NCZOS_BASE + "demo.py?k=" + _NCZOS_KEY),
+)
+
+
+def _ncz_os_name():
+    """'Windows 11', 'Linux (Debian GNU/Linux 12)', 'Linux (Arch Linux)', 'macOS 14.5' ..."""
+    try:
+        if sys.platform.startswith("win"):
+            rel = platform.release() or ""
+            try:
+                build = int((platform.version() or "0.0.0").split(".")[2])
+            except (IndexError, ValueError):
+                build = 0
+            if rel == "10" and build >= 22000:             # Windows 11 still reports "10"
+                rel = "11"
+            return ("Windows " + rel).strip()
+        if sys.platform == "darwin":
+            return ("macOS " + (platform.mac_ver()[0] or "")).strip()
+        if sys.platform.startswith("linux"):
+            info = {}
+            for p in ("/etc/os-release", "/usr/lib/os-release"):
+                try:
+                    with open(p, encoding="utf-8") as f:
+                        for ln in f:
+                            k, _s, v = ln.strip().partition("=")
+                            if k:
+                                info[k] = v.strip().strip('"')
+                    break
+                except OSError:
+                    continue
+            name = info.get("NAME") or info.get("ID") or ""
+            if name:
+                return "Linux (%s)" % ((name + " " + info.get("VERSION_ID", "")).strip())
+            return "Linux"
+    except Exception:
+        _log_exc("_ncz_os_name")
+    return platform.system() or sys.platform
+
+
+def _ncz_nczos_dir():
+    return os.path.join(os.path.dirname(get_launcher_settings_path()), "NCZ-OS-Installer")
+
+
+def _ncz_run_elevated_ps(script_path, cwd, on_started=None):
+    """Windows: UAC prompt, then PowerShell as administrator with the execution policy bypassed for that one process
+    (-ExecutionPolicy Bypass; the machine-wide policy is left alone), running the script. Waits for it and returns its exit code.
+    Raises PermissionError when the user says no to the UAC prompt."""
+    import ctypes
+    from ctypes import wintypes
+
+    class SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("fMask", ctypes.c_ulong), ("hwnd", wintypes.HWND),
+                    ("lpVerb", wintypes.LPCWSTR), ("lpFile", wintypes.LPCWSTR), ("lpParameters", wintypes.LPCWSTR),
+                    ("lpDirectory", wintypes.LPCWSTR), ("nShow", ctypes.c_int), ("hInstApp", wintypes.HINSTANCE),
+                    ("lpIDList", ctypes.c_void_p), ("lpClass", wintypes.LPCWSTR), ("hkeyClass", wintypes.HKEY),
+                    ("dwHotKey", wintypes.DWORD), ("hIconOrMonitor", wintypes.HANDLE), ("hProcess", wintypes.HANDLE)]
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
+    shell32.ShellExecuteExW.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    info = SHELLEXECUTEINFOW()
+    info.cbSize = ctypes.sizeof(info)
+    info.fMask = 0x00000040                                # SEE_MASK_NOCLOSEPROCESS: we want the handle to wait on
+    info.lpVerb = "runas"                                  # = "Run as administrator" (UAC prompt)
+    info.lpFile = "powershell.exe"
+    info.lpParameters = '-NoProfile -ExecutionPolicy Bypass -File "%s"' % script_path
+    info.lpDirectory = cwd
+    info.nShow = 1
+    if not shell32.ShellExecuteExW(ctypes.byref(info)):
+        if ctypes.get_last_error() == 1223:                # ERROR_CANCELLED: UAC declined
+            raise PermissionError("Administrator permission was declined.")
+        raise OSError("Couldn't start PowerShell as administrator (error %d)." % ctypes.get_last_error())
+    h = info.hProcess
+    if not h:
+        return 0
+    try:
+        if on_started:
+            on_started()
+        kernel32.WaitForSingleObject(h, 0xFFFFFFFF)
+        code = wintypes.DWORD(1)
+        kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+        return int(code.value)
+    finally:
+        kernel32.CloseHandle(h)
+
+
+class _NczOsSig(QObject):
+    status = pyqtSignal(str)
+    prog = pyqtSignal(int)            # 0-100, or -1 = indeterminate
+    done = pyqtSignal(int)            # exit code of the installer
+    fail = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+
+class _NczOsCancel(Exception):
+    pass
+
+
+class NczOsInstallDialog(QDialog):
+    """Small progress popup: downloads the three NCZ OS files into one folder, then runs the installer as administrator."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Install NCZ OS")
+        self.setModal(True)
+        self.setFixedSize(440, 190)
+        self._stage = "download"
+        self._cancel = False
+        self._folder = _ncz_nczos_dir()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(10)
+        self.title = QLabel("Downloading NCZ OS...")
+        self.title.setStyleSheet("font-size:16px;font-weight:700;")
+        lay.addWidget(self.title)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
+        self.bar.setFormat("%p%")
+        self.bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.bar.setFixedHeight(20)
+        lay.addWidget(self.bar)
+        self.detail = QLabel("")
+        self.detail.setWordWrap(True)
+        self.detail.setObjectName("RowDesc")
+        lay.addWidget(self.detail, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.btn = QPushButton("Cancel")
+        self.btn.setMinimumHeight(32)
+        self.btn.clicked.connect(self._on_btn)
+        row.addWidget(self.btn)
+        lay.addLayout(row)
+        self.sig = _NczOsSig()
+        self.sig.status.connect(self._on_status)
+        self.sig.prog.connect(self._on_prog)
+        self.sig.done.connect(self._on_done)
+        self.sig.fail.connect(self._on_fail)
+        self.sig.cancelled.connect(self.reject)
+        threading.Thread(target=self._work, daemon=True).start()
+
+    # ---- worker thread ----
+    def _download(self, idx, name, url, dest):
+        total_files = len(_NCZOS_FILES)
+        req = urllib.request.Request(url, headers={"User-Agent": "NCZ-Games-Launcher"})
+        part = dest + ".part"
+        with urllib.request.urlopen(req, timeout=30, context=_NCZ_SSL_CTX) as resp, open(part, "wb") as out:
+            size = int(resp.headers.get("Content-Length") or 0)
+            got = 0
+            while True:
+                if self._cancel:
+                    raise _NczOsCancel()
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+                got += len(chunk)
+                frac = (got / size) if size else 0.0
+                self.sig.prog.emit(min(99, int((idx + min(frac, 1.0)) * 100 / total_files)))
+                self.sig.status.emit("%s  (%d of %d)%s" % (name, idx + 1, total_files,
+                                                          ("  -  %.1f MB" % (got / 1048576.0)) if got else ""))
+        with open(part, "rb") as f:                         # a hosting error page must not be run as a script
+            head = f.read(512).lstrip().lower()
+        if os.path.getsize(part) == 0 or head.startswith((b"<!doctype", b"<html")):
+            os.remove(part)
+            raise ValueError("The download of %s didn't return the file (the server sent an error page)." % name)
+        os.replace(part, dest)
+
+    def _work(self):
+        try:
+            os.makedirs(self._folder, exist_ok=True)
+            for i, (name, url) in enumerate(_NCZOS_FILES):
+                self._download(i, name, url, os.path.join(self._folder, name))
+            self._stage = "install"
+            self.sig.prog.emit(-1)
+            self.sig.status.emit("waiting-uac")
+            ps1 = os.path.join(self._folder, _NCZOS_FILES[0][0])
+            code = _ncz_run_elevated_ps(ps1, self._folder, on_started=lambda: self.sig.status.emit("installing"))
+            self.sig.done.emit(code)
+        except _NczOsCancel:
+            self.sig.cancelled.emit()
+        except PermissionError as ex:
+            self.sig.fail.emit(str(ex))
+        except Exception as ex:
+            _log_exc("NCZ OS install")
+            self.sig.fail.emit(str(ex))
+
+    # ---- UI side ----
+    def _on_status(self, text):
+        if text == "waiting-uac":
+            self.title.setText("Waiting for administrator permission...")
+            self.detail.setText("Windows is asking for permission to run the installer as administrator. Choose Yes to continue.")
+        elif text == "installing":
+            self.title.setText("Installing NCZ OS...")
+            self.detail.setText("The installer is running in a PowerShell window. Leave it open until it finishes.")
+            self.btn.setEnabled(False)
+            self.btn.setText("Please wait")
+        else:
+            self.detail.setText(text)
+
+    def _on_prog(self, pc):
+        if pc < 0:
+            self.bar.setRange(0, 0)
+            self.btn.setEnabled(False)                      # nothing to cancel once the installer is starting
+        else:
+            self.bar.setRange(0, 100)
+            self.bar.setValue(pc)
+
+    def _on_btn(self):
+        if self._stage == "download":
+            self._cancel = True
+            self.btn.setEnabled(False)
+            self.detail.setText("Cancelling...")
+        else:
+            self.accept()
+
+    def _on_done(self, code):
+        self._stage = "end"
+        self.bar.setRange(0, 100)
+        if code == 0:
+            self.bar.setValue(100)
+            self.title.setText("NCZ OS is installed")
+            self.accept()
+            ans = QMessageBox.question(self.parentWidget(), "Restart your computer?",
+                                       "NCZ OS finished installing. Restart your computer now to finish?",
+                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                       QMessageBox.StandardButton.Yes)
+            if ans == QMessageBox.StandardButton.Yes:
+                try:
+                    subprocess.Popen(["shutdown", "/r", "/t", "10", "/c", "Restarting to finish installing NCZ OS"],
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                except Exception:
+                    _log_exc("NCZ OS restart")
+                    QMessageBox.warning(self.parentWidget(), "Restart", "Couldn't restart automatically. Please restart your computer yourself.")
+        else:
+            self.bar.setValue(0)
+            self.title.setText("The installer didn't finish")
+            self.detail.setText("It exited with code %d. The downloaded files are in:\n%s" % (code, self._folder))
+            self.btn.setEnabled(True)
+            self.btn.setText("Close")
+
+    def _on_fail(self, text):
+        self._stage = "end"
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
+        self.title.setText("Couldn't install NCZ OS")
+        self.detail.setText(text)
+        self.btn.setEnabled(True)
+        self.btn.setText("Close")
+
+    def reject(self):
+        if self._stage == "install":                        # the administrator PowerShell is still running
+            return
+        if self._stage == "download":
+            self._cancel = True
+        super().reject()
+
+
+class NczAboutBox(QWidget):
+    """Settings > About: the wordmark, launcher version, operating system and the Install NCZ OS button (above Credits)."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("NczAboutBox")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+        info = QFrame()
+        info.setObjectName("Panel")
+        il = QVBoxLayout(info)
+        il.setContentsMargins(22, 18, 22, 18)
+        il.setSpacing(10)
+        self.logo = QLabel()
+        self.logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        il.addWidget(self.logo, 0, Qt.AlignmentFlag.AlignHCenter)
+        for name, value in (("NCZ Launcher version", NCZ_LAUNCHER_VERSION), ("Operating system", _ncz_os_name())):
+            r = QHBoxLayout()
+            n = QLabel(name)
+            n.setObjectName("RowTitle")
+            v = QLabel(value)
+            v.setStyleSheet("font-weight:600;")
+            v.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            v.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            r.addWidget(n)
+            r.addStretch(1)
+            r.addWidget(v)
+            il.addLayout(r)
+        lay.addWidget(info)
+        self.refresh_wordmark()
+        try:
+            _theme_listeners.append(self._theme_changed)     # recolour the wordmark when the accent / theme changes
+        except Exception:
+            pass
+        inst = QFrame()
+        inst.setObjectName("Panel")
+        row = QHBoxLayout(inst)
+        row.setContentsMargins(22, 18, 22, 18)
+        txt = QVBoxLayout()
+        txt.setSpacing(2)
+        t = QLabel("Install NCZ OS")
+        t.setObjectName("RowTitle")
+        on_win = sys.platform.startswith("win")
+        d = QLabel("Downloads the NCZ OS installer, runs it as administrator and offers to restart your computer when it's done."
+                   if on_win else "NCZ OS can only be installed from Windows.")
+        d.setObjectName("RowDesc")
+        d.setWordWrap(True)
+        txt.addWidget(t)
+        txt.addWidget(d)
+        self.install_btn = QPushButton("Install NCZ OS")
+        self.install_btn.setObjectName("Primary")
+        self.install_btn.setFixedWidth(160)
+        self.install_btn.setMinimumHeight(36)
+        self.install_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.install_btn.setEnabled(on_win)
+        self.install_btn.clicked.connect(self._install)
+        row.addLayout(txt, 1)
+        row.addWidget(self.install_btn)
+        lay.addWidget(inst)
+
+    def _theme_changed(self):
+        try:
+            self.refresh_wordmark()
+        except RuntimeError:                                 # the widget is gone
+            pass
+
+    def refresh_wordmark(self):
+        try:
+            app = QApplication.instance()
+            light = app.palette().window().color().lightness() >= 128
+            accent = THEMES["light" if light else "dark"].get("accent", "#a666ff")
+            pm = _ncz_wordmark_pixmap(accent, light, max(1.0, float(self.devicePixelRatioF())))
+            if pm is not None:
+                self.logo.setFixedSize(int(round(pm.width() / pm.devicePixelRatio())), int(round(pm.height() / pm.devicePixelRatio())))
+                self.logo.setPixmap(pm)
+        except Exception:
+            _log_exc("NczAboutBox.refresh_wordmark")
+
+    def _install(self):
+        if not sys.platform.startswith("win"):
+            return
+        ans = QMessageBox.question(
+            self.window(), "Install NCZ OS",
+            "This downloads the NCZ OS installer files, then runs the installer in PowerShell as administrator. It makes "
+            "changes to Windows itself.\n\nWindows will ask for permission first. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        NczOsInstallDialog(self.window()).exec()
+
 
 def _rework_navbar(self):
     sidebar = self.nav_group.button(0).parent()
@@ -31959,10 +33462,13 @@ def _rework_navbar(self):
         credits.layout().setContentsMargins(0, 26, 0, 0)
         content = self.settings_page._content_layout
         last = content.itemAt(content.count() - 1)
-        if last is not None and last.spacerItem() is not None:
-            content.insertWidget(content.count() - 1, credits)
-        else:
-            content.addWidget(credits)
+        pos = content.count() - 1 if (last is not None and last.spacerItem() is not None) else content.count()
+        try:
+            content.insertWidget(pos, NczAboutBox())             # version / OS / Install NCZ OS, just above Credits
+            pos += 1
+        except Exception:
+            _log_exc("NczAboutBox")
+        content.insertWidget(pos, credits)
     except Exception:
         _log_exc("_rework_navbar")
 
@@ -34709,7 +36215,7 @@ Opens Steam and joins, the same as accepting an invite in Steam => يفتح ست
 Open in your video player => فتح في مشغّل الفيديو لديك
 <   Friends => <   الأصدقاء
 Cancel reply (Esc) => إلغاء الرد (Esc)
-Attach images or videos (you can also paste or drop them) => إرفاق صور أو فيديوهات (يمكنك أيضًا لصقها أو إسقاطها)
+Attach files (you can also paste or drop them) => إرفاق ملفات (يمكنك أيضًا لصقها أو إسقاطها)
 Emoji => إيموجي
 Invite to a Steam game => دعوة إلى لعبة ستيم
 Steam Web API key => مفتاح Steam Web API
@@ -35262,6 +36768,11 @@ FitGirl => فت جرل ريباكس
 FitGirl Repacks => فت جرل ريباكس
 Liquid Glass => زجاج سائل
 AnkerGames => انكر جامز
+NCZ Launcher version => إصدار مشغّل NCZ
+Operating system => نظام التشغيل
+Install NCZ OS => تثبيت NCZ OS
+Downloads the NCZ OS installer, runs it as administrator and offers to restart your computer when it's done. => ينزّل مثبّت NCZ OS ويشغّله كمسؤول ويعرض إعادة تشغيل الجهاز عند الانتهاء.
+NCZ OS can only be installed from Windows. => يمكن تثبيت NCZ OS من ويندوز فقط.
 """
 _I18N_AR = {}
 for _ln in _I18N_AR_SRC.strip().splitlines():
@@ -52319,7 +53830,7 @@ def _bpz_ls(path):
             try:
                 if e.is_dir():
                     dirs.append(e)
-                elif os.path.splitext(e.name)[1].lower() in CHAT_IMAGE_EXTS + CHAT_VIDEO_EXTS:
+                else:
                     files.append(e)
             except OSError:
                 continue
@@ -52447,7 +53958,7 @@ def _bpz_paint_ov(self, p, w, h, acc):
         ov["rects"].append((r.intersected(clip), ("row", n)))
     p.restore()
     if len(ents) <= 1:
-        self._x_msg(p, QRectF(bx, top, bw, bh * 0.5), "No images or videos in this folder")
+        self._x_msg(p, QRectF(bx, top, bw, bh * 0.5), "No files in this folder")
     p.setFont(self._font(h * 0.0185))
     p.setPen(QColor(150, 150, 175))
     p.drawText(QRectF(bx + pad, by + bh - h * 0.05, bw - 2 * pad, h * 0.035), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
@@ -54841,6 +56352,10 @@ def _ncz_organize(sp):
                 panels.append(pan)
             w.hide()                                                         # the empty shell (its title / hint) is not needed any more
             w.split_into(panels)
+            continue
+        if w.objectName() == "NczAboutBox":                                  # version / OS / Install NCZ OS: top of the About page
+            sh["pages"]["About"].layout().addWidget(w)
+            sh["raw"].append((w, "About"))
             continue
         t = _ncz_block_title(w)
         if w.objectName() == "CreditsSection":
@@ -62880,11 +64395,21 @@ def _as_img(url):
 def _as_sgdb_pick(path, key):
     """Best-scored image of a SteamGridDB list endpoint, as bytes (None when there isn't one)."""
     try:
-        for item in ((_sgdb_get_json(path, key) or {}).get("data") or []):
-            if isinstance(item, dict) and item.get("url"):
-                b = _as_img(item["url"])
-                if b:
-                    return b
+        items = [i for i in ((_sgdb_get_json(path, key) or {}).get("data") or []) if isinstance(i, dict) and i.get("url")]
+        if "/icons/" in path:
+            # SteamGridDB lists icons by score, whatever their size, so the first one is often a 16-64 px icon that looks
+            # pixelated. Take the best-scored icon that is at least 128 px; if there is none, the largest one.
+            def side(i):
+                try:
+                    return min(int(i.get("width") or 0), int(i.get("height") or 0))
+                except (TypeError, ValueError):
+                    return 0
+            big = [i for i in items if side(i) >= 128]
+            items = big or sorted(items, key=side, reverse=True)
+        for item in items:
+            b = _as_img(item["url"])
+            if b:
+                return b
     except Exception:
         _log_exc("_as_sgdb_pick")
     return None
@@ -66442,9 +67967,9 @@ def _nd_creator_games():
 NONDEV_GAMES = [
     dict(id="ncz-tetris", title="NCZ Tetris", cover="ncz-tetris.png", folder="NCZ Tetris",
          creator_uid="UVB56Q0TMHQ4z8PDXvypPnnz3ot2",       # account whose profile picture + username show as "Made by"
-         win_url="https://www.mediafire.com/file/bff9yxbazw9tbo1/NCZ-Tetris.exe/file",
+         win_url="https://ncz-file-hosting.pages.dev/api/d/ncz-tetris/NCZ-Tetris.exe?k=e6a225fe2603e09819262ce4",
          win_file="NCZ-Tetris.exe",
-         linux_url="https://www.mediafire.com/file/kaj9vmsbsqxiw7i/NCZ-Tetris-1.0.0-x86_64.AppImage/file",
+         linux_url="https://ncz-file-hosting.pages.dev/api/d/ncz-tetris/NCZ-Tetris-1.0.0-x86_64.AppImage?k=e6a225fe2603e09819262ce4",
          linux_file="NCZ-Tetris-1.0.0-x86_64.AppImage"),
 ]
 
@@ -66457,7 +67982,9 @@ def _nd_platform(g):
     return None, None
 
 def _nd_resolve_mediafire(page_url):
-    """MediaFire page -> direct download link."""
+    """MediaFire page -> direct download link (any other URL is already direct and is returned as-is)."""
+    if "mediafire.com" not in page_url:
+        return page_url
     req = urllib.request.Request(page_url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=NET_TIMEOUT, context=_NCZ_SSL_CTX) as resp:
         html_text = resp.read().decode("utf-8", errors="replace")
@@ -66532,7 +68059,7 @@ class NondevDownloadWorker(QThread):
             page, fname = _nd_platform(g)
             if not page:
                 raise RuntimeError(f"{g['title']} has no build for this operating system.")
-            self.status_update.emit("Resolving MediaFire link...")
+            self.status_update.emit("Resolving download link...")
             headers = {"User-Agent": "Mozilla/5.0"}
             first = (_nd_resolve_mediafire(page), headers)
             part = resumable_download(self, lambda: (_nd_resolve_mediafire(page), headers),
@@ -67000,7 +68527,7 @@ _remote_cards = _nd_remote_cards
 # The Download button only lights up while gtavi.txt (NCZ file hosting, ncz-launcher repo) is NOT empty. The file's
 # contents are the game's download link. The game goes into the library through the fan-game library (same cards,
 # Launch / Uninstall / shortcuts / cloud library as every other game) and downloads + installs through the same
-# download queue and archive installer as Game Jolt / itch.io games.
+# download queue as Game Jolt / itch.io games; the install itself is done by a helper script (see GTA6_HELPER_URL).
 GTA6_ID = 900_000_006                       # below ITCH_ID_BASE, so it never counts as an itch.io / GameBanana game
 GTA6_TITLE = "Grand Theft Auto VI"
 GTA6_LINK_URL = _ncz_host("gtavi.txt")
@@ -67111,45 +68638,370 @@ def _gta_fetch_media():
     return out
 
 
-class GtaViDownloadWorker(GameJoltDownloadWorker):
-    """Reads the link from gtavi.txt (again whenever a fresh one is needed), downloads it and installs it like any other game."""
-    def __init__(self, title, existing_zip_path=None):
-        super().__init__(title, "", GTA6_ID, existing_zip_path)
+# ── GTA VI install: games-auth.py (from NCZ file hosting) authenticates the purchase, downloads the game and, when it is done,
+# leaves <game folder>/Play-VIctory.cmd behind. The launcher runs it with pythonw inside the game folder, sends its output to a
+# log file and reads the "Progress: x% | Speed: y Mbps | Peers: n" lines (printed about once a second) from that log. ──
+GTA6_HELPER_URL = "https://ncz-file-hosting.pages.dev/api/d/ncz-launcher/games-auth.py?k=cc804fcd25417d26275c2ba7"
+GTA6_HELPER_NAME = "games-auth.py"
+GTA6_HELPER_LOG = "games-auth.log"
+GTA6_PLAY_CMD = "Play-VIctory.cmd"
+GTA6_HELPER_STATUS = "Downloading Grand Theft Auto VI helper..."       # shown until the helper's log prints something
+_GTA_PROGRESS_RE = re.compile(r"Progress:\s*([\d.]+)\s*%\s*\|\s*Speed:\s*([\d.]+)\s*Mbps\s*\|\s*Peers:\s*(\d+)", re.I)
+_GTA_BAR_RE = re.compile(r"^\[[^\]]*\]\s*([\d.]+)\s*%\s*(?:\(([^)]*)\))?\s*\|\s*(.*)$")   # [####----]  46.50% (420.0 MB/903.2 MB) | File: game.exe | Speed: 4.12 Mbps
+_GTA_SIZE_RE = re.compile(r"([\d.]+)\s*([KMGT]?)B?\s*(?:/|of)\s*([\d.]+)\s*([KMGT]?)B", re.I)       # 420.0 MB/903.2 MB
+_GTA_UNITS = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4}
 
-    @staticmethod
-    def _find_link(*_a):
-        link = _gta_read_link()
-        if not link:
-            raise ValueError("Grand Theft Auto VI isn't available to download yet.")
-        headers = {"User-Agent": "Mozilla/5.0"}
-        if re.match(r"^https?://(?:www\.)?mediafire\.com/(?:file|view)/", link):
-            return _nd_resolve_mediafire(link), headers          # a MediaFire page -> its direct link
-        return link, headers
+
+def _gta_fmt_speed(mbps):
+    """The log / helper speed is in megabits per second; the card shows megabytes per second."""
+    return f"{float(mbps) / 8:.2f} MB/s"
+
+
+def _gta_fmt_eta(sec):
+    """Seconds -> '1h 02m' / '4m 10s' / '35s'; '--' when it can't be told yet."""
+    if sec is None or sec != sec or sec < 0 or sec > 99 * 86400:
+        return "--"
+    sec = int(round(sec))
+    d, r = divmod(sec, 86400)
+    h, r = divmod(r, 3600)
+    m, sc = divmod(r, 60)
+    if d:
+        return f"{d}d {h}h"
+    if h:
+        return f"{h}h {m:02d}m"
+    return f"{m}m {sc:02d}s" if m else f"{sc}s"
+_GTA_SPEED_RE = re.compile(r"([\d.]+)\s*([KMG]?)(b(?:it)?ps|B/s)", re.I)
+_GTA_WORKERS = set()            # running workers stay referenced, even when their card is cancelled and deleted
+
+
+def _gta_parse_log(text):
+    """One line of the helper's log -> {pct, phase ("File" / "Extracting"), name, mbps, peers (or None), complete}, or None
+    when it isn't a progress line. Understands  `[####----]  46.50% | File: x | Speed: 4.12 Mbps`,
+    `[####] 100.00% | Extracting: x | Complete` and the older `Progress: 5% | Speed: 4 Mbps | Peers: 3`."""
+    m = _GTA_PROGRESS_RE.search(text)
+    if m:
+        return dict(pct=float(m.group(1)), phase="File", name="", mbps=float(m.group(2)), peers=int(m.group(3)), complete=False,
+                    done=0, total=0)
+    m = _GTA_BAR_RE.match(text)
+    if not m:
+        return None
+    info = dict(pct=float(m.group(1)), phase="File", name="", mbps=0.0, peers=None, complete=False, done=0, total=0)
+    sm = _GTA_SIZE_RE.search(text)        # the size can sit anywhere in the line
+    if sm:
+        info["done"] = float(sm.group(1)) * _GTA_UNITS[sm.group(2).lower()]
+        info["total"] = float(sm.group(3)) * _GTA_UNITS[sm.group(4).lower()]
+    for field in m.group(3).split("|"):
+        f = field.strip()
+        low = f.lower()
+        if low.startswith("file:"):
+            info["name"] = f[5:].strip()
+        elif low.startswith("extracting:"):
+            info["phase"], info["name"] = "Extracting", f[11:].strip()
+        elif low.startswith("torrent:"):
+            info["phase"], info["name"] = "Torrent", f[8:].strip()
+        elif low.startswith("speed:"):
+            spm = _GTA_SPEED_RE.search(f)
+            if spm:
+                v = float(spm.group(1)) * {"": 1e-6, "k": 1e-3, "m": 1.0, "g": 1e3}[spm.group(2).lower()]
+                info["mbps"] = v * 8 if spm.group(3) == "B/s" else v        # megabits per second
+        elif low.startswith("peers:"):
+            digits = re.sub(r"\D", "", f)
+            info["peers"] = int(digits) if digits else None
+        elif low == "complete":
+            info["complete"] = True
+    return info
+
+
+def _gta_pythonw():
+    """Command (list) that runs a script with pythonw (no console window); a plain python where pythonw doesn't exist
+    (Linux / macOS). None when no Python can be found (frozen builds have none of their own)."""
+    win = sys.platform.startswith("win")
+    if not getattr(sys, "frozen", False):
+        if win:
+            w = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+            if os.path.exists(w):
+                return [w]
+        return [sys.executable]
+    if win:
+        if shutil.which("pythonw"):
+            return ["pythonw"]
+        if shutil.which("pyw"):
+            return ["pyw", "-3"]
+        py = shutil.which("python")
+        if py:
+            w = os.path.join(os.path.dirname(py), "pythonw.exe")
+            return [w] if os.path.exists(w) else [py]
+        return None
+    for n in ("python3", "python"):
+        p = shutil.which(n)
+        if p:
+            return [p]
+    return None
+
+
+def _gta_fetch_helper(game_dir, on_progress=None, is_cancelled=lambda: False):
+    """Downloads games-auth.py (about 119 MB) into the game folder, replacing an older copy, and returns its path.
+    on_progress(done_bytes, total_bytes, mbps) is called about 4 times a second with the real, measured speed
+    (total is 0 when the server doesn't say how big the file is). Raises RuntimeError("CANCELLED") when cancelled."""
+    req = urllib.request.Request(GTA6_HELPER_URL, headers={"User-Agent": "NCZ-Games-Launcher", "Cache-Control": "no-cache"})
+    path = os.path.join(game_dir, GTA6_HELPER_NAME)
+    part = path + ".part"
+    last, ok = None, False
+    for attempt in range(3):
+        try:
+            done, t0, mark, mark_done, mbps = 0, time.time(), time.time(), 0, 0.0
+            with urllib.request.urlopen(req, timeout=30, context=_NCZ_SSL_CTX) as resp, open(part, "wb") as f:
+                total = int(resp.headers.get("Content-Length") or 0)
+                while True:
+                    if is_cancelled():
+                        raise RuntimeError("CANCELLED")
+                    buf = resp.read(256 * 1024)
+                    if not buf:
+                        break
+                    if done == 0 and buf.lstrip()[:1] == b"<":
+                        raise ValueError("the server answered with a web page instead of the script")
+                    f.write(buf)
+                    done += len(buf)
+                    now = time.time()
+                    if on_progress and now - mark >= 0.25:
+                        inst = (done - mark_done) * 8 / 1e6 / (now - mark)      # megabits per second since the last report
+                        mbps = inst if mbps == 0 else mbps * 0.6 + inst * 0.4    # lightly smoothed
+                        mark, mark_done = now, done
+                        on_progress(done, total, mbps)
+            if done == 0:
+                raise ValueError("the file was empty")
+            if total and done < total:
+                raise ValueError(f"the download stopped at {done} of {total} bytes")
+            if on_progress:
+                on_progress(done, total or done, mbps)
+            ok = True
+            break
+        except Exception as e:
+            last = e
+            if str(e) == "CANCELLED":
+                break
+            time.sleep(1.5)
+    if not ok:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        if str(last) == "CANCELLED":
+            raise RuntimeError("CANCELLED")
+        raise RuntimeError(f"Couldn't download the Grand Theft Auto VI helper: {last}")
+    os.replace(part, path)
+    return path
+
+
+def _gta_kill(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if sys.platform.startswith("win"):      # the helper's child processes go with it
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            proc.terminate()
+    except Exception:
+        _log_exc("gta kill helper")
+        try:
+            proc.kill()
+        except Exception:    # expected: it may have exited meanwhile
+            pass
+
+
+def _gta_run_helper(py, script, game_dir, on_event, is_cancelled, set_proc=None):
+    """Runs the helper in game_dir and follows its log until it exits. pythonw has no console, so stdout/stderr go to a
+    log file that is read about twice a second. on_event(kind, *args): ("output",) when the log first gets any text,
+    ("progress", info) per progress line (info as in _gta_parse_log), ("line", text) for anything else.
+    Returns (exit code, last log lines); the exit code is None when it was cancelled."""
+    log_path = os.path.join(game_dir, GTA6_HELPER_LOG)
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    kwargs = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform.startswith("win") else {}
+    tail, pending, started = [], b"", False
+    with open(log_path, "wb") as logf, open(log_path, "rb") as rf:
+        # _RealPopen, not subprocess.Popen: the process tracker counts anything started from a game's folder as that game
+        # being played, which would put GTA VI on Discord (and in friends' presence) while the helper downloads it
+        proc = _RealPopen(py + ["-u", script], cwd=game_dir, env=env, stdin=subprocess.DEVNULL,
+                                stdout=logf, stderr=subprocess.STDOUT, **kwargs)
+        if set_proc:
+            set_proc(proc)
+        while True:
+            if is_cancelled():
+                _gta_kill(proc)
+                return None, tail
+            exited = proc.poll() is not None            # checked before reading, so the last bytes are never missed
+            chunk = rf.read()
+            if chunk and not started:
+                started = True
+                on_event("output")
+            data = pending + chunk
+            if data:
+                parts = re.split(rb"[\r\n]+", data)     # progress is redrawn with \r, so \r ends a record too
+                pending = b"" if exited else parts.pop()   # the last piece may still be half written
+                for piece in parts:
+                    text = piece.decode("utf-8", "replace").strip()
+                    if not text:
+                        continue
+                    info = _gta_parse_log(text)
+                    if info:
+                        on_event("progress", info)
+                    else:
+                        tail = (tail + [text])[-20:]
+                        on_event("line", text)
+            if exited:
+                return proc.returncode, tail
+            time.sleep(0.4)
+
+
+class GtaViDownloadWorker(GameJoltDownloadWorker):
+    """Downloads games-auth.py into the game folder, runs it with pythonw and follows its log. The progress signal carries
+    (percent, info, Mbps) here, which GtaViDownloadCard knows how to show."""
+    def __init__(self, title):
+        super().__init__(title, "", GTA6_ID, None)
+        self._proc = None
+        _GTA_WORKERS.add(self)
+
+    def cancel(self):
+        super().cancel()
+        _gta_kill(self._proc)
+
+    def _on_event(self, kind, *args):
+        if kind == "output":
+            self.status_update.emit("Starting...")
+        elif kind == "progress":
+            info = args[0]
+            self.progress.emit(info["pct"], info, info["mbps"])
+        elif kind == "line":
+            self.status_update.emit(args[0][:60])
 
     def run(self):
-        dest_path, fresh = None, False
         try:
-            if self.existing_zip_path and os.path.exists(self.existing_zip_path):
-                dest_path = self.existing_zip_path
-            else:
-                self.status_update.emit("Getting the download link...")
-                url, headers = self._find_link()
-                self.download_url = url
-                dest_path = _gj_stream(self, url, headers, self._find_link)
-                fresh = True
+            game_dir = installed_game_dir(sanitize_folder_name(self.title))
+            os.makedirs(game_dir, exist_ok=True)
+            _rpc_download.update(owner=id(self), text="Starting...", start=int(time.time()))
+            _discord_rpc.poke()
+            self.status_update.emit(GTA6_HELPER_STATUS)
+            script = _gta_fetch_helper(game_dir, lambda d, t, m: self.progress.emit(d, (d, t), m),
+                                       lambda: self._is_cancelled)
             if self._is_cancelled:
-                if fresh and dest_path and os.path.exists(dest_path):
-                    os.remove(dest_path)
                 self.failed.emit("CANCELLED")
                 return
-            self.status_update.emit("Installing...")
-            _gj_install_file(dest_path, installed_game_dir(sanitize_folder_name(self.title)))
-            self.finished.emit(dest_path)
+            py = _gta_pythonw()
+            if not py:
+                raise RuntimeError("Python isn't installed, so the Grand Theft Auto VI helper can't run.\n"
+                                   "Install Python 3 and try again.")
+            code, tail = _gta_run_helper(py, script, game_dir, self._on_event, lambda: self._is_cancelled,
+                                         lambda p: setattr(self, "_proc", p))
+            if self._is_cancelled or code is None:
+                self.failed.emit("CANCELLED")
+                return
+            log = "\n".join(tail[-8:])
+            if code != 0:
+                raise RuntimeError(f"The helper stopped with exit code {code}." + (f"\n\n{log}" if log else ""))
+            play = os.path.join(game_dir, GTA6_PLAY_CMD)
+            if not os.path.isfile(play):
+                raise RuntimeError(f"The helper finished, but {GTA6_PLAY_CMD} wasn't created." + (f"\n\n{log}" if log else ""))
+            self.finished.emit(play)
         except Exception as e:
             if self._is_cancelled or str(e) == "CANCELLED":
                 self.failed.emit("CANCELLED")
                 return
+            _log_exc("gta install")
             self.failed.emit(str(e))
+        finally:
+            _GTA_WORKERS.discard(self)
+            if _rpc_download.get("owner") == id(self):      # finished, failed or cancelled: take it off Discord
+                _rpc_download["owner"] = None
+                _discord_rpc.poke()
+
+
+class GtaViDownloadCard(DownloadCard):
+    """The helper reports percent / Mbps / peers instead of bytes, so this card shows those as they are."""
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.pause_btn.hide()           # a running helper script can't be paused
+        self._eta_key, self._eta_bps, self._eta_samples = None, 0.0, []
+
+    def _gta_eta(self, info, pct):
+        """Seconds left for the item the log is on now, or None. Uses the log's own speed (smoothed) with the bytes left;
+        without a speed (extracting) or without sizes (old log format) it uses how fast the numbers actually moved."""
+        key = (info["phase"], info.get("name"))
+        now = time.time()
+        if key != self._eta_key:
+            self._eta_key, self._eta_bps, self._eta_samples = key, 0.0, []
+        if info["complete"] or pct >= 100:
+            return 0
+        total, done = float(info.get("total") or 0), float(info.get("done") or 0)
+        bps = float(info.get("mbps") or 0) * 1e6 / 8
+        if bps > 0:
+            self._eta_bps = bps if self._eta_bps <= 0 else self._eta_bps * 0.8 + bps * 0.2
+        self._eta_samples = [x for x in self._eta_samples if now - x[0] <= 20] + [(now, done if total > 0 else pct)]
+        if total > 0 and self._eta_bps > 0:
+            return max(0.0, total - done) / self._eta_bps
+        t0, v0 = self._eta_samples[0]
+        if now - t0 >= 2 and self._eta_samples[-1][1] > v0:
+            rate = (self._eta_samples[-1][1] - v0) / (now - t0)
+            return ((total - done) if total > 0 else (100.0 - pct)) / rate
+        return None
+
+    def on_progress(self, percent, info, mbps):
+        """info is the helper's log line (a dict, see _gta_parse_log), or (done, total) while games-auth.py itself downloads."""
+        if isinstance(info, tuple):
+            done, total = info
+            if total > 0:
+                self.progress_bar.setRange(0, 100)
+                self.progress_bar.setValue(int(done * 100 / total))
+                size = f"{_fmt_size(done)} / {_fmt_size(total)}"
+            else:
+                self.progress_bar.setRange(0, 0)
+                size = f"{_fmt_size(done)} downloaded"
+            self.info_label.setText(f"Speed: {_gta_fmt_speed(mbps)} | {size}")
+            if _rpc_download.get("owner") and total > 0:
+                _rpc_download["text"] = f"Preparing... {int(done * 100 / total)}%"
+            return
+        pct = max(0.0, min(100.0, float(percent)))
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(int(pct))
+        name = info.get("name") or ""
+        eta = self._gta_eta(info, pct)
+        size = f"{_fmt_size(info['done'])} / {_fmt_size(info['total'])}" if info.get("total") else ""
+        eta_txt = "" if info["complete"] else f"ETA {_gta_fmt_eta(eta)}"
+        if _rpc_download.get("owner"):
+            what = "Extracting " if info["phase"] == "Extracting" else ""
+            _rpc_download["text"] = f"{what}{pct:.1f}%" + (f" ({size})" if size else "") + (f" | {eta_txt}" if eta_txt else "")
+        if info["phase"] == "Extracting":
+            self.status_label.setText(" | ".join(x for x in ("Extracting...", eta_txt) if x))
+            parts = [f"Extracting: {name}" if name else "Extracting"]
+            if size:
+                parts.append(size)
+            parts.append("Complete" if info["complete"] else f"{pct:.2f}%")
+        else:
+            self.status_label.setText(" | ".join(x for x in (f"{pct:.2f}%", eta_txt) if x))
+            lead = f"{info['phase']}: {name}" if info["phase"] == "Torrent" and name else name
+            parts = [lead] if lead else []
+            if size:
+                parts.append(size)
+            parts.append("Complete" if info["complete"] else f"Speed: {_gta_fmt_speed(mbps)}")
+            if info.get("peers") is not None:
+                parts.append(f"Peers: {info['peers']}")
+        self.info_label.setText(" | ".join(parts))
+
+
+# The game starts from Play-VIctory.cmd (written by the helper when it finishes), not from an .exe. Until that file exists the
+# game counts as not installed, so a half-downloaded game never shows "Launch".
+_RPC_ASSET_KEYS[GTA6_TITLE.casefold()] = "gta6"      # Discord art asset named "gta6" (optional; no picture without it)
+_gta_prev_installed_exe = _fan_installed_exe
+
+def _gta_installed_exe(title):
+    if title == GTA6_TITLE:
+        play = os.path.join(installed_game_dir(sanitize_folder_name(title)), GTA6_PLAY_CMD)
+        return play if os.path.isfile(play) else None
+    return _gta_prev_installed_exe(title)
+
+_fan_installed_exe = _gta_installed_exe
 
 
 class _GtaThumb(QLabel):
@@ -67238,7 +69090,7 @@ class GtaViPage(QWidget):
         super().__init__(parent)
         self.setObjectName("Content")
         self.state_cb = None                # set by the app: () -> (installed, in library)
-        self._link_ok = None                # None = not checked yet, True = gtavi.txt has a link, False = empty
+        self._link_ok = True                # the download is always available (gtavi.txt no longer gates it)
         self._net_err = False
         self._checking = False
         self._last_check = 0.0
@@ -67428,6 +69280,7 @@ class GtaViPage(QWidget):
 
     # ── gtavi.txt ──
     def check_link(self, force=False):
+        return                                  # gtavi.txt no longer gates the download
         if self._checking or (not force and time.time() - self._last_check < 10):
             return
         self._checking = True
@@ -67598,25 +69451,58 @@ def _gta_add(self):
     self.apply_filter()
     self._gta_refresh()
 
+_GTA_NV_RE = re.compile(r"nvidia|geforce|rtx|gtx|quadro", re.I)
+_gta_nv = {"ok": False}         # only a "yes" is remembered, so installing an NVIDIA card / driver later just works
+
+def _gta_detect_nvidia():
+    """(has_nvidia, [gpu names]); slow (PowerShell / nvidia-smi), so call it off the GUI thread."""
+    names = []
+    try:
+        names = [g["name"] for g in _hw_detect_gpus()]
+    except Exception:
+        _log_exc("gta nvidia check")
+    ok = any(_GTA_NV_RE.search(n) for n in names)
+    if ok:
+        _gta_nv["ok"] = True
+    return ok, names
+
 def _gta_download(self, cover_path=""):
-    ok, link, _err = BusyDialog("Checking if the download is available...", _gta_read_link, self).run()
-    page = self.__dict__.get("gtavi_page")
-    if not ok:
-        QMessageBox.warning(self, "Grand Theft Auto VI", "Couldn't check if the download is available.\n"
-                            "Check your connection and try again.")
+    """GTA VI needs an NVIDIA graphics card: the PC is checked first and the download only starts when one is found."""
+    if _gta_nv["ok"]:
+        return self._gta_download_start(cover_path)
+    if getattr(self, "_gta_nv_checking", False):
         return
-    if not link:
-        QMessageBox.information(self, "Grand Theft Auto VI", "The download isn't available yet.")
-        if page is not None:
-            page.check_link(force=True)
-        return
-    cancelled, existing = _ask_existing_archive(self, GTA6_TITLE)
-    if cancelled:
-        return
-    worker = GtaViDownloadWorker(GTA6_TITLE, existing)
+    self._gta_nv_checking = True
+    worker = TaskWorker(_gta_detect_nvidia)
+    _GTA_WORKERS.add(worker)
+
+    def finish():
+        self._gta_nv_checking = False
+        _GTA_WORKERS.discard(worker)
+
+    def done(res):
+        finish()
+        ok, names = res
+        if ok:
+            self._gta_download_start(cover_path)
+            return
+        found = "\n".join(names) if names else "no graphics card could be detected"
+        QMessageBox.warning(self, GTA6_TITLE, f"{GTA6_TITLE} needs an NVIDIA graphics card, so it can't be downloaded on this PC.\n\n"
+                                              f"Found: {found}")
+
+    def failed(msg):
+        finish()
+        QMessageBox.warning(self, GTA6_TITLE, f"Couldn't check this PC's graphics card, so the download wasn't started.\n\n{msg}")
+
+    worker.done.connect(done)
+    worker.failed.connect(failed)
+    worker.start()
+
+def _gta_download_start(self, cover_path=""):
+    worker = GtaViDownloadWorker(GTA6_TITLE)
     worker.finished.connect(lambda _p: (self._fan_refresh(GTA6_ID), self._gta_refresh()))
     worker.failed.connect(lambda _m: self._gta_refresh())
-    card = DownloadCard(GTA6_TITLE, "", 0, cover_path or self._gta_cover(), self, worker=worker)
+    card = GtaViDownloadCard(GTA6_TITLE, "", 0, cover_path or self._gta_cover(), self, worker=worker)
     self.downloads_page.add_download_card(card)
     self.nav_group.button(6).setChecked(True)
     self.pages.setCurrentWidget(self.downloads_page)
@@ -67626,6 +69512,7 @@ AdaptiveApp._gta_refresh = _gta_refresh
 AdaptiveApp._gta_open = _gta_open
 AdaptiveApp._gta_add = _gta_add
 AdaptiveApp._gta_download = _gta_download
+AdaptiveApp._gta_download_start = _gta_download_start
 
 
 # the library card of GTA VI: "Rockstar Games" instead of "Fan game", no Game Jolt entries, View Details opens the tab
@@ -68616,6 +70503,123 @@ class _SvCollection(QScrollArea):
             self._relayout()
 
 
+# ── "About this game" panel under the links bar: Steam games get their store description + trailers, the NCZ games get the
+# descriptions written here (no trailers). Steam data is fetched once per game in the background and cached next to the art. ──
+_SV_NCZ_ABOUT = {
+    "ae": "The first ever NCZ game, a game made by MM33 where animatronics picked by NCZ haunt you down, with a lot of easter eggs",
+    "ncz2": "A sequel to Five Nights at NCZ AE in the franchise, you are a nightguard desperate for money and work in the newly made NCZ Pizzeria after the old one shut down.",
+    "nczreturn": "A very long anticipated game made as a sequel to the Five Nights at NCZ AE series, Releases between 4 December 2026 -- 14 December 2026",
+    "nczfront": "A fork of OpenFront made with more features and optimization, made by Notacape",
+    "nondev-ncz-tetris": "Simply tetris, with many modes and features and nice ui, made by h4mz4",
+    "nczreturn": "A very long anticipated game made as a sequel to the Five Nights at NCZ AE & 2 series, Releases between 4 December 2026 -- 14 December 2026",
+    "chess": "A game made by jsmm33 that introduces simple chess to NCZ games launcher, with bots, a chess engine and an elo system",
+}
+_sv_about_inflight = set()
+_sv_about_fail = {}             # slug -> time of the last failed fetch (retried after 10 minutes)
+_SV_ABOUT_TTL = 7 * 86400
+
+
+class _SvWrapLabel(QLabel):
+    """Word-wrapped label that always asks for the height its text needs (a plain wrapped QLabel inside the scroll area got cut off)."""
+    def __init__(self):
+        super().__init__()
+        self.setWordWrap(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+
+    def _fit(self):
+        if self.width() > 0:
+            h = self.heightForWidth(self.width())
+            if h > 0 and self.minimumHeight() != h:
+                self.setMinimumHeight(h)
+
+    def setText(self, t):
+        super().setText(t)
+        self._fit()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit()
+
+
+class _SvAboutBus(QObject):
+    ready = pyqtSignal(str)         # art cache slug
+
+
+def _sv_about_read(slug):
+    """Cached {'text', 'movies': [{'name', 'webm', 'mp4'}], 'stale'} of a Steam game, or None when never fetched."""
+    try:
+        with open(os.path.join(_sv_art_dir(), f"{slug}.about.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    data["stale"] = time.time() - float(data.get("ts") or 0) > _SV_ABOUT_TTL
+    return data
+
+
+def _sv_about_fetch(bus, slug, appid):
+    try:
+        raw = _http_get(f"https://store.steampowered.com/api/appdetails?appids={appid}&l=english", timeout=15)
+        info = ((json.loads(raw.decode("utf-8", errors="replace")).get(str(appid)) or {}).get("data")) or {}
+        text = info.get("short_description") or ""
+        if not text.strip():
+            text = (info.get("about_the_game") or "")[:700]
+        text = re.sub(r"\s+", " ", html_lib.unescape(re.sub(r"<[^>]+>", " ", text))).strip()
+        d = _sv_art_dir()
+        movies = []
+        for i, m in enumerate((info.get("movies") or [])[:3]):
+            webm, mp4 = m.get("webm") or {}, m.get("mp4") or {}
+            entry = {"name": str(m.get("name") or f"Trailer {i + 1}"),
+                     "webm": webm.get("max") or webm.get("480") or "", "mp4": mp4.get("max") or mp4.get("480") or ""}
+            if not (entry["webm"] or entry["mp4"]):
+                continue
+            try:
+                with open(os.path.join(d, f"{slug}.trailer{len(movies)}.jpg"), "wb") as f:
+                    f.write(_http_get(m.get("thumbnail") or "", timeout=15))
+            except Exception:    # expected: no thumbnail, the trailer still plays (tile shows its name)
+                pass
+            movies.append(entry)
+        with open(os.path.join(d, f"{slug}.about.json"), "w", encoding="utf-8") as f:
+            json.dump({"ts": time.time(), "text": text, "movies": movies}, f)
+        _sv_about_fail.pop(slug, None)
+    except Exception:
+        _log_exc("_sv_about_fetch")
+        _sv_about_fail[slug] = time.time()
+    finally:
+        _sv_about_inflight.discard(slug)
+        try:
+            bus.ready.emit(slug)
+        except RuntimeError:
+            pass
+
+
+class _SvTrailerDialog(QDialog):
+    """Plays a Steam trailer inside the launcher (QtWebEngine). Without WebEngine it opens in the browser instead."""
+    def __init__(self, parent, name, webm, mp4):
+        super().__init__(parent)
+        self.setWindowTitle(name)
+        self.resize(960, 560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        from PyQt6.QtWebEngineWidgets import QWebEngineView    # lazy: saves memory/startup until used
+        self.view = QWebEngineView()
+        try:
+            from PyQt6.QtWebEngineCore import QWebEngineSettings
+            self.view.settings().setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
+        except Exception:
+            _log_exc("sv trailer settings")
+        srcs = "".join(f'<source src="{html_lib.escape(u)}" type="{t}">' for u, t in ((webm, "video/webm"), (mp4, "video/mp4")) if u)
+        self.view.setHtml('<body style="margin:0;background:#000"><video controls autoplay style="width:100vw;height:100vh">'
+                          + srcs + "</video></body>", QUrl("https://store.steampowered.com/"))
+        lay.addWidget(self.view)
+
+    def done(self, r):
+        try:
+            self.view.setUrl(QUrl("about:blank"))        # stops the sound
+        except Exception:
+            _log_exc("sv trailer close")
+        super().done(r)
+
+
 class _SvView(QWidget):
     def __init__(self, app, page, root_layout):
         super().__init__()
@@ -68780,6 +70784,40 @@ class _SvView(QWidget):
         wl.setContentsMargins(36, 16, 36, 0)
         wl.addWidget(self.links)
         bl.addWidget(wrap)
+        self.about = QWidget()
+        self.about.setObjectName("SvAbout")
+        al = QVBoxLayout(self.about)
+        al.setContentsMargins(36, 18, 36, 28)
+        al.setSpacing(14)
+        # two "Panel" cards, the same frames the rest of the launcher uses (liquid glass in the glass theme)
+        self.about_card = QFrame()
+        self.about_card.setObjectName("Panel")
+        ac = QVBoxLayout(self.about_card)
+        ac.setContentsMargins(22, 18, 22, 20)
+        ac.setSpacing(8)
+        self.about_title = QLabel("ABOUT THIS GAME")
+        self.about_text = _SvWrapLabel()
+        ac.addWidget(self.about_title)
+        ac.addWidget(self.about_text)
+        self.trail_card = QFrame()
+        self.trail_card.setObjectName("Panel")
+        tc = QVBoxLayout(self.trail_card)
+        tc.setContentsMargins(22, 18, 22, 20)
+        tc.setSpacing(10)
+        self.trail_title = QLabel("TRAILERS")
+        self.trail_host = QWidget()
+        self.trail_l = QHBoxLayout(self.trail_host)
+        self.trail_l.setContentsMargins(0, 0, 0, 0)
+        self.trail_l.setSpacing(14)
+        tc.addWidget(self.trail_title)
+        tc.addWidget(self.trail_host)
+        al.addWidget(self.about_card)
+        al.addWidget(self.trail_card)
+        self.about.hide()
+        bl.addWidget(self.about)
+        self.about_slug, self._about_key, self._about_appid, self._about_title = "", "", 0, ""
+        self.about_bus = _SvAboutBus(self)
+        self.about_bus.ready.connect(self._about_ready)
         bl.addStretch(1)
         self.detail.setWidget(body)
         self.col = _SvCollection(self)
@@ -68852,6 +70890,9 @@ class _SvView(QWidget):
             st.cap.setStyleSheet(f"color: {n['sub']}; font-size: 11px; font-weight: bold; letter-spacing: 1px;")
             st.val.setStyleSheet(f"color: {n['text']}; font-size: 14px; font-weight: {'bold' if _glass_on() else '600'};")
         self.empty.setStyleSheet(f"color: {n['sub']}; padding: 20px;")
+        for lbl in (self.about_title, self.trail_title):
+            lbl.setStyleSheet(f"color: {n['sub']}; font-size: 11px; font-weight: bold; letter-spacing: 1px;")
+        self.about_text.setStyleSheet(f"color: {n['text']}; font-size: 14px; font-weight: 500;")
         self.icon_cache = {}
 
     # ── list ──
@@ -69072,6 +71113,7 @@ class _SvView(QWidget):
         if force or self.cur_slug == "":
             self._load_art(card, title)
             self._build_links(card, title, menu)
+            self._load_about(card, title)
 
     def _load_art(self, card, title):
         key, appid, cover = _sv_card_meta(self.app, card, title)
@@ -69095,6 +71137,65 @@ class _SvView(QWidget):
         self.hero.set_art(hero, logo, cov, title, credit)
         if _sv_art_state(slug) == "todo":
             _sv_enqueue(self.bus, slug, (title, appid, key, cover), front=True)
+
+    def _load_about(self, card, title):
+        key, appid, _cover = _sv_card_meta(self.app, card, title)
+        self.about_slug, self._about_key, self._about_appid, self._about_title = _sv_slug(title, appid, key), key, appid, title
+        self._render_about()
+
+    def _about_ready(self, slug):
+        if slug == self.about_slug:
+            self._render_about()
+
+    def _render_about(self):
+        slug, key, appid = self.about_slug, self._about_key, self._about_appid
+        text, movies = _SV_NCZ_ABOUT.get(key, "") or (GTA6_ABOUT if self._about_title == GTA6_TITLE else ""), []
+        if not text:
+            if not appid or str(key).startswith("nondev-"):        # not a Steam game and no description written for it
+                self.about.hide()
+                return
+            data = _sv_about_read(slug)
+            if (data is None or data["stale"]) and slug not in _sv_about_inflight \
+                    and time.time() - _sv_about_fail.get(slug, 0) > 600:
+                _sv_about_inflight.add(slug)
+                threading.Thread(target=_sv_about_fetch, args=(self.about_bus, slug, appid), daemon=True).start()
+            if data is None:
+                text = "" if slug in _sv_about_fail else "Loading description..."
+            else:
+                text, movies = data.get("text") or "", data.get("movies") or []
+        while self.trail_l.count():
+            it = self.trail_l.takeAt(0)
+            if it.widget() is not None:
+                it.widget().hide()
+                it.widget().setParent(None)
+                it.widget().deleteLater()
+        if not text and not movies:
+            self.about.hide()
+            return
+        self.about_text.setText(text)
+        self.about_card.setVisible(bool(text))
+        d = _sv_art_dir()
+        for i, mv in enumerate(movies):
+            tile = _GtaThumb(mv["name"])
+            tile.setFixedSize(320, 180)
+            tile.setStyleSheet("background: rgba(128,128,128,0.22); border-radius: 4px; font-size: 12px;")
+            pm = QPixmap(os.path.join(d, f"{slug}.trailer{i}.jpg"))
+            if not pm.isNull():
+                tile.setPixmap(_gta_with_play_icon(pm.scaled(320, 180, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                                             Qt.TransformationMode.SmoothTransformation)))
+            tile.setToolTip(mv["name"])
+            tile.clicked.connect(lambda m=mv: self._play_trailer(m))
+            self.trail_l.addWidget(tile)
+        self.trail_l.addStretch(1)
+        self.trail_card.setVisible(bool(movies))
+        self.about.show()
+
+    def _play_trailer(self, mv):
+        try:
+            _SvTrailerDialog(self, mv["name"], mv.get("webm", ""), mv.get("mp4", "")).exec()
+        except Exception:
+            _log_exc("sv trailer")
+            webbrowser.open(mv.get("mp4") or mv.get("webm") or "")
 
     def _art_ready(self, slug):
         if slug == self.cur_slug and self.sel_card is not None:
@@ -69174,9 +71275,29 @@ class _SvView(QWidget):
 
     def _row_menu(self, card, title, btn, pos):
         menu = QMenu(self)
+        try:        # the game's own 3-dot menu first (Create Desktop Shortcut, Launch Options, Uninstall ...)
+            prim = _sv_prim(card) if card is not None else None
+            if prim is not None and prim.isEnabled() and (prim.text() or "").strip():
+                menu.addAction(prim.text().strip()).triggered.connect(lambda _c=False, p=prim: p.click())
+                menu.addSeparator()
+            card_menu = _sv_menu(card) if card is not None else None
+            if card_menu is not None:
+                added = 0
+                for act in card_menu.actions():
+                    if act.isSeparator():
+                        if added and not menu.actions()[-1].isSeparator():
+                            menu.addSeparator()
+                    elif act.isVisible():
+                        menu.addAction(act)
+                        added += 1
+                if added and not menu.actions()[-1].isSeparator():
+                    menu.addSeparator()
+        except Exception:
+            _log_exc("_row_menu")
         menu.addAction("Refresh Assets").triggered.connect(lambda _c=False: self._refresh_one(card, title))
         menu.addAction("Clear Assets").triggered.connect(lambda _c=False: self._clear_one(card, title))
         menu.exec(btn.mapToGlobal(pos))
+        QTimer.singleShot(150, self.refresh)
 
     def _start_refresh(self, jobs):
         if not jobs:
@@ -70746,6 +72867,162 @@ _IgApp.setStyleSheet = _ig_set_stylesheet
 # A window with a sidebar of setting groups (General, Launch Options, Compatibility, Saves & Sync, Shortcuts & Steam, Files & Updates).
 # The pages are built from the game's own ••• menu, so every game type keeps the options it already has, and a group with nothing in it
 # is not shown. The quick ••• / arrow menu next to Play stays as it was.
+# ── desktop shortcuts use the game's sidebar icon (the small square icon of the Library list), not the exe's icon ──
+# New shortcuts get it when they are made, and the first launch after this update rewrites the icon of every game shortcut the
+# launcher made (the ones that open the launcher with --launch-game / --game-exe); the rest of each shortcut is left alone.
+_SC_SIDEBAR_FLAG = "shortcut_sidebar_icons_v1"
+
+def _sc_icon_dir():
+    d = os.path.join(os.path.dirname(get_launcher_settings_path()), "shortcut_icons")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+def _sc_sidebar_icon_file(app, card, title):
+    """File with the icon the Library list shows for this game (.ico on Windows, .png elsewhere), or ''. GUI thread only."""
+    import hashlib    # lazy: saves memory/startup until used
+    key, appid, _cover = _sv_card_meta(app, card, title)
+    slug = _sv_slug(title, appid, key)
+    ip = os.path.join(_sv_art_dir(), f"{slug}.icon")
+    pm = QPixmap(ip) if os.path.exists(ip) else QPixmap()
+    if pm.isNull():
+        pm = _sv_card_pix(card)                  # the list falls back to the cover too
+    if pm.isNull():
+        return ""
+    side = min(pm.width(), pm.height())
+    sq = pm.copy((pm.width() - side) // 2, (pm.height() - side) // 2, side, side)
+    img = sq.scaled(256, 256, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation) \
+            .toImage().convertToFormat(QImage.Format.Format_ARGB32)
+    tag = hashlib.md5(bytes(img.constBits().asstring(img.sizeInBytes()))).hexdigest()[:8]     # new pixels -> new file name
+    ext = ".ico" if sys.platform.startswith("win") else ".png"
+    d = _sc_icon_dir()
+    name = f"{slug}-{tag}{ext}"
+    dest = os.path.join(d, name)
+    if not os.path.exists(dest) and not img.save(dest, "ICO" if ext == ".ico" else "PNG"):
+        return ""
+    for f in os.listdir(d):                       # older icons of the same game
+        if f.startswith(slug + "-") and f != name:
+            try:
+                os.remove(os.path.join(d, f))
+            except OSError:
+                pass
+    return dest
+
+def _sc_sidebar_icon_map(app):
+    """{normalised title: icon file} for every game in the Library."""
+    out = {}
+    for _n, items in _sv_groups(app):
+        for card, title in items:
+            try:
+                f = _sc_sidebar_icon_file(app, card, title)
+            except Exception:
+                _log_exc("sidebar icon file")
+                f = ""
+            if f:
+                out[_norm_title(title)] = f
+    return out
+
+def _sc_is_ours(path):
+    """True for a game shortcut the launcher made: it starts the launcher with --launch-game or --game-exe."""
+    try:
+        low = path.lower()
+        if low.endswith(".lnk") and sys.platform.startswith("win"):
+            r = _desk_parse_lnk(path)
+            blob = (r[1] or "") if r else ""
+        elif low.endswith(".desktop") and not sys.platform.startswith("win"):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                blob = f.read()
+        else:
+            return False
+        return "--launch-game" in blob or "--game-exe" in blob
+    except Exception:
+        return False
+
+def _sc_set_icon(path, icon):
+    """Changes only the icon of a shortcut file. Raises on failure."""
+    if path.lower().endswith(".lnk"):
+        ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut({_ps_quote(path)});"
+              f"$s.IconLocation={_ps_quote(icon + ',0')};$s.Save()")
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                       check=True, capture_output=True, timeout=30, creationflags=0x08000000)
+        return
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.read().splitlines()
+    new = "Icon=" + icon
+    if any(ln.startswith("Icon=") for ln in lines):
+        lines = [new if ln.startswith("Icon=") else ln for ln in lines]
+    else:
+        at = next((i for i, ln in enumerate(lines) if ln.startswith("Terminal=")), len(lines))
+        lines.insert(at, new)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+def _sc_sidebar_icons_once(window):
+    """First launch since the update: every launcher-made game shortcut on the desktop gets its sidebar icon."""
+    try:
+        if _ncz_profile or load_launcher_settings().get(_SC_SIDEBAR_FLAG):
+            return
+        icons = _sc_sidebar_icon_map(window)         # builds the icon files on the GUI thread
+        if not icons:
+            return                                   # library not built yet: tried again next launch
+        stems = {(sanitize_folder_name(t) or "").casefold(): _norm_title(t) for _n, items in _sv_groups(window) for _c, t in items}
+        dirs = list(_desktop_dirs())
+
+        def work():
+            try:
+                for d in dirs:
+                    try:
+                        names = sorted(os.listdir(d))
+                    except OSError:
+                        continue
+                    for n in names:
+                        path = os.path.join(d, n)
+                        stem, ext = os.path.splitext(n)
+                        if ext.lower() not in (".lnk", ".desktop") or not os.path.isfile(path) or os.path.islink(path):
+                            continue
+                        if not _sc_is_ours(path):
+                            continue
+                        norm = _norm_title(_sc_launcher_title(path)) if _sc_launcher_title(path) else stems.get(stem.casefold(), "")
+                        icon = icons.get(norm) or icons.get(stems.get(stem.casefold(), ""))
+                        if not icon:
+                            continue
+                        try:
+                            _sc_set_icon(path, icon)
+                        except Exception:
+                            _log_exc("sidebar icon shortcut")
+                st = load_launcher_settings()
+                st[_SC_SIDEBAR_FLAG] = True
+                save_launcher_settings(st)
+            except Exception:
+                _log_exc("sidebar icons work")
+        threading.Thread(target=work, daemon=True).start()
+    except Exception:
+        _log_exc("_sc_sidebar_icons_once")
+
+_sc_prev_convert_sb = _ncz_convert_shortcuts_once
+
+def _ncz_convert_shortcuts_once(window):
+    _sc_prev_convert_sb(window)
+    QTimer.singleShot(12000, lambda w=window: _sc_sidebar_icons_once(w))      # after the library's art had time to load
+
+_sc_prev_create_sb = create_game_shortcut
+
+def create_game_shortcut(app, title, exe, compat_tool="", fallback_icon="", launch_args=None):
+    result = _sc_prev_create_sb(app, title, exe, compat_tool, fallback_icon, launch_args)
+    try:
+        from PyQt6.QtCore import QStandardPaths    # lazy: saves memory/startup until used
+        win = getattr(QApplication.instance(), "_ncz_main_window", None) or app
+        desktop = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation) or os.path.expanduser("~/Desktop")
+        path = os.path.join(desktop, (sanitize_folder_name(title) or "Game") + (".lnk" if sys.platform.startswith("win") else ".desktop"))
+        if os.path.isfile(path) and _sc_is_ours(path):
+            want = _norm_title(title)
+            card = next((c for _n, items in _sv_groups(win) for c, t in items if _norm_title(t) == want), None)
+            icon = _sc_sidebar_icon_file(win, card, title) if card is not None else ""
+            if icon:
+                _sc_set_icon(path, icon)
+    except Exception:
+        _log_exc("shortcut sidebar icon")
+    return result
+
 _gs_prev_add_shortcut_action = _add_shortcut_action
 
 def _add_shortcut_action(app, card, title, exe_fn, tool_fn=lambda: "", cover="", key=None):
@@ -72295,6 +74572,551 @@ def _bpg_paint(self, e):
 
 
 _BigPicture.paintEvent = _bpg_paint
+
+
+# ── "Ask every time": custom game address per server  +  "Re-extract game zip" in every game's menu ──
+# 1) The server popup got an "Address of the game's page" box. If the automatic address (the slug) is wrong, paste the right page
+#    address, pick the server, and it is remembered for that game + server (used by every later download / update of it).
+# 2) Every game's ••• menu (and so its Settings window, which is built from that menu) got "Re-extract game zip...": it looks for the
+#    game's downloaded archive, or lets you choose one, and extracts it into the game's folder again.
+def _su_path():
+    return os.path.join(os.path.dirname(get_launcher_settings_path()), "server_urls.json")
+
+def _su_key(title):
+    return re.sub(r"[^a-z0-9]+", "", (title or "").lower())
+
+def _su_load():
+    try:
+        with open(_su_path(), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def _su_save(d):
+    try:
+        os.makedirs(os.path.dirname(_su_path()), exist_ok=True)
+        with open(_su_path(), "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=2)
+    except Exception:
+        _log_exc("_su_save")
+
+def _su_get(title, server):
+    v = (_su_load().get(_su_key(title)) or {}).get(str(server), "")
+    return v if isinstance(v, str) and v.lower().startswith(("http://", "https://")) else ""
+
+def _su_set(title, server, url):
+    d = _su_load()
+    d.setdefault(_su_key(title), {})[str(server)] = url.strip()
+    _su_save(d)
+
+def _su_clear(title):
+    d = _su_load()
+    if d.pop(_su_key(title), None) is not None:
+        _su_save(d)
+
+_su_prev_game_url = pw_game_url
+
+def pw_game_url(title, server=None):
+    try:
+        custom = _su_get(title, server or pw_server())
+        if custom:
+            return custom
+    except Exception:
+        _log_exc("pw_game_url custom")
+    return _su_prev_game_url(title, server)
+
+_su_prev_dlg_init = _ServerPickDialog.__init__
+_su_prev_dlg_pick = _ServerPickDialog._pick
+
+def _su_dlg_init(self, parent, title):
+    _su_prev_dlg_init(self, parent, title)
+    try:
+        lay = self.layout()
+        box = QVBoxLayout()
+        box.setSpacing(4)
+        lbl = QLabel("Wrong page? Paste the game's page address for the server you pick (optional):")
+        lbl.setWordWrap(True)
+        lbl.setObjectName("GsSub")
+        self.url_edit = QLineEdit()
+        self.url_edit.setPlaceholderText("https://...   (leave empty to use the automatic address)")
+        self.url_edit.setClearButtonEnabled(True)
+        box.addWidget(lbl)
+        box.addWidget(self.url_edit)
+        if _su_load().get(_su_key(title)):
+            forget = QPushButton("Forget my saved addresses for this game")
+            forget.clicked.connect(lambda _c=False: (_su_clear(title), forget.setText("Saved addresses removed"), forget.setEnabled(False)))
+            box.addWidget(forget)
+        lay.insertLayout(max(lay.count() - 1, 0), box)       # just above Cancel
+    except Exception:
+        _log_exc("_su_dlg_init")
+
+def _su_dlg_pick(self, sid):
+    edit = getattr(self, "url_edit", None)
+    url = edit.text().strip() if edit is not None else ""
+    if url:
+        if not url.lower().startswith(("http://", "https://")):
+            QMessageBox.warning(self, "Game address", "The address must start with http:// or https://")
+            return
+        _su_set(self.title_text, sid, url)
+    _su_prev_dlg_pick(self, sid)
+
+_ServerPickDialog.__init__ = _su_dlg_init
+_su_prev_on_probed = _ServerPickDialog._on_probed
+
+def _su_on_probed(self, sid, state):
+    _su_prev_on_probed(self, sid, state)
+    if state == "404":      # not found with the automatic address: still pickable (paste the right address below)
+        b = self.btns[sid]
+        name = PW_SERVER_NAMES[sid][0]
+        b.setEnabled(True)
+        b.setText(f"{name}\nNot found (404) - pick anyway / paste the right address")
+
+_ServerPickDialog._on_probed = _su_on_probed
+_ServerPickDialog._pick = _su_dlg_pick
+
+# ── Re-extract game zip ──
+from PyQt6.QtWidgets import QProgressDialog
+_RZ_EXTS = (".zip", ".rar", ".7z")
+
+def _rz_find_archive(title):
+    """The downloaded archive of this game: the usual lookup first, then every library folder and ~/Downloads."""
+    try:
+        f = find_existing_archive_for_title(title)
+        if f:
+            return f
+    except Exception:
+        _log_exc("_rz_find_archive")
+    nt = re.sub(r"[^a-z0-9]", "", title.lower())
+    if len(nt) < 3:
+        return None
+    dirs = [DOWNLOAD_DIR, GAMES_DIR, os.path.join(os.path.expanduser("~"), "Downloads")]
+    try:
+        dirs += list(load_launcher_settings().get("library_dirs", []))
+    except Exception:
+        pass
+    seen = set()
+    for d in dirs:
+        d = os.path.abspath(d) if d else ""
+        if not d or d in seen or not os.path.isdir(d):
+            continue
+        seen.add(d)
+        try:
+            for f in sorted(os.listdir(d)):
+                if f.lower().endswith(_RZ_EXTS) and nt in re.sub(r"[^a-z0-9]", "", os.path.splitext(f)[0].lower()):
+                    return os.path.join(d, f)
+        except Exception:
+            continue
+    return None
+
+class _RzJob(QObject):
+    done = pyqtSignal(str)          # "" = ok, otherwise the error text
+
+def _rz_begin(app, title):
+    zpath = _rz_find_archive(title)
+    if zpath:
+        box = QMessageBox(app)
+        box.setWindowTitle("Re-extract game zip")
+        box.setText(f"Found the file for {title}:\n{zpath}\n\nExtract it into the game's folder again? Existing files are overwritten.")
+        yes = box.addButton("Re-extract", QMessageBox.ButtonRole.AcceptRole)
+        other = box.addButton("Choose another file...", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is other:
+            zpath = None
+        elif clicked is not yes:
+            return
+    if not zpath:
+        start = DOWNLOAD_DIR if os.path.isdir(DOWNLOAD_DIR) else os.path.expanduser("~")
+        zpath, _f = QFileDialog.getOpenFileName(app, f"Select the zip / rar / 7z of {title}", start,
+                                                "Archives (*.zip *.rar *.7z);;All files (*)")
+        if not zpath:
+            return
+    target = installed_game_dir(sanitize_folder_name(title))
+    prog = QProgressDialog(f"Extracting {title}...", "", 0, 0, app)
+    prog.setWindowTitle("Re-extract game zip")
+    prog.setCancelButton(None)
+    prog.setWindowModality(Qt.WindowModality.WindowModal)
+    prog.setMinimumDuration(0)
+    prog.show()
+    job = _RzJob()
+    app._rz_jobs = getattr(app, "_rz_jobs", []) + [job]      # keep it alive until it reports
+    def finished(err):
+        prog.close()
+        try:
+            app._rz_jobs.remove(job)
+        except Exception:
+            pass
+        if err:
+            QMessageBox.warning(app, "Re-extract game zip", f"Couldn't extract the file:\n{err}")
+        else:
+            QMessageBox.information(app, "Re-extract game zip", f"{title} was extracted again into:\n{target}")
+    job.done.connect(finished)
+    def work():
+        try:
+            extract_archive(zpath, target)
+            job.done.emit("")
+        except Exception as e:
+            _log_exc("_rz_begin")
+            job.done.emit(str(e) or e.__class__.__name__)
+    threading.Thread(target=work, daemon=True).start()
+
+_rz_prev_decorate = _lb_decorate
+
+def _rz_decorate(self, card, title):
+    _rz_prev_decorate(self, card, title)
+    if card.property("_rz_more") is not None:
+        return
+    card.setProperty("_rz_more", True)
+    try:
+        more = card.findChild(QPushButton, "MoreButton")
+        menu = more.menu() if more is not None else None
+        if menu is None:
+            return
+        act = menu.addAction("Re-extract game zip...")
+        act.setToolTip("Look for this game's downloaded zip and extract it into the game's folder again")
+        act.triggered.connect(lambda _c=False: _rz_begin(self, title))
+    except Exception:
+        _log_exc("_rz_decorate")
+
+_lb_decorate = _rz_decorate
+
+# the Settings window sorts menu entries into pages by their text
+_GS_DESC["Re-extract game zip"] = "Look for this game's downloaded zip (or pick one) and extract it into the game's folder again."
+_rz_prev_page_of = _gs_page_of
+_rz_prev_button_text = _gs_button_text
+
+def _gs_page_of(text):
+    return "Files & Updates" if "extract" in (text or "").lower() else _rz_prev_page_of(text)
+
+def _gs_button_text(text):
+    return "Find zip" if "extract" in (text or "").lower() else _rz_prev_button_text(text)
+
+
+# ── Desktop shortcuts for every game: uninstalled, web, Store and Fangames ──
+# Before, "Create Desktop Shortcut" only worked for installed games that have an .exe.
+#   * installed game (has an exe)          -> unchanged (the earlier shortcut code runs)
+#   * web game (NCZFront, Chess, ...)       -> shortcut opens the launcher, which starts the game
+#   * uninstalled game in the library       -> shortcut opens the launcher, which offers to install it
+#   * Store / Fangames game (not in library)-> right-click the card (or use the button on its page); the shortcut opens
+#                                              the launcher on that game's page
+# All of them run `main.py --launch-game <title>`; Store / Fangames ones carry "ncz-open:<kind>:<id>:<title>" as the title.
+_NCZ_OPEN_PREFIX = "ncz-open:"
+_NCZ_INSTALL_BTN_RE = re.compile(r"^\W*(install|download|get)\b", re.I)
+
+def _ncz_show_main(window):
+    try:
+        window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMinimized)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+    except Exception:
+        _log_exc("_ncz_show_main")
+
+def _ncz_find_card(window, title):
+    want = _norm_title(title)
+    for card, name in _remote_cards(window):
+        if name == title or _norm_title(name) == want:
+            return card
+    return None
+
+def _ncz_install_button(card):
+    try:
+        for b in card.findChildren(QPushButton):
+            if b.isEnabled() and _NCZ_INSTALL_BTN_RE.match(b.text() or ""):
+                return b
+    except RuntimeError:    # expected: the widget may already be deleted
+        pass
+    return None
+
+def _ncz_is_running(title):
+    want = _norm_title(title)
+    return any(_norm_title(k) == want for k in list(_running))
+
+def _ncz_offer_install(window, card, title, btn):
+    _ncz_show_main(window)
+    ans = QMessageBox.question(window, "Launch Game", f"{title} isn't installed yet.\n\nInstall it now?")
+    if ans == QMessageBox.StandardButton.Yes:
+        btn.click()
+
+def _ncz_cover_icon(cover, name, use_cover=True):
+    """An icon file made from the game's cover (.ico on Windows, .png elsewhere); the launcher's own icon if that fails."""
+    try:
+        if use_cover and cover and os.path.isfile(cover):
+            from PyQt6.QtGui import QImage    # lazy: saves memory/startup until used
+            img = QImage(cover)
+            if not img.isNull():
+                side = min(img.width(), img.height())
+                sq = img.copy((img.width() - side) // 2, (img.height() - side) // 2, side, side)
+                sq = sq.scaled(256, 256, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                win = sys.platform.startswith("win")
+                folder = os.path.join(os.path.dirname(get_launcher_settings_path()), "shortcut_icons")
+                os.makedirs(folder, exist_ok=True)
+                path = os.path.join(folder, re.sub(r"[^A-Za-z0-9_-]+", "_", name) + (".ico" if win else ".png"))
+                if sq.save(path, "ICO" if win else "PNG"):
+                    return path
+    except Exception:
+        _log_exc("_ncz_cover_icon")
+    try:
+        return prepare_shortcut_icon() or ""
+    except Exception:
+        return ""
+
+def _ncz_write_open_shortcut(display_title, arg, cover="", use_cover=True, icon=""):
+    """Desktop shortcut that runs `<launcher> --launch-game <arg>`. Returns its path. Raises on failure."""
+    from PyQt6.QtCore import QStandardPaths    # lazy: saves memory/startup until used
+    desktop = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation) or os.path.expanduser("~/Desktop")
+    os.makedirs(desktop, exist_ok=True)
+    safe = sanitize_folder_name(display_title) or "Game"
+    argv, workdir = _ncz_game_launch_argv(arg)
+    icon = icon or _ncz_cover_icon(cover, safe, use_cover)
+    if sys.platform.startswith("win"):
+        target = os.path.join(desktop, safe + ".lnk")
+        q = _ps_quote
+        ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut({q(target)});"
+              f"$s.TargetPath={q(argv[0])};$s.Arguments={q(subprocess.list2cmdline(argv[1:]))};"
+              f"$s.WorkingDirectory={q(workdir)};"
+              + (f"$s.IconLocation={q(icon + ',0')};" if icon else "")
+              + f"$s.Description={q(display_title)};$s.Save()")
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                       check=True, capture_output=True, timeout=30, creationflags=0x08000000)
+        return target
+    target = os.path.join(desktop, safe + ".desktop")
+    with open(target, "w", encoding="utf-8") as f:
+        f.write("[Desktop Entry]\nType=Application\n"
+                f"Name={display_title}\nExec={_ncz_desktop_exec(argv)}\nPath={workdir}\n"
+                + (f"Icon={icon}\n" if icon else "") + "Terminal=false\nCategories=Game;\n")
+    os.chmod(target, 0o755)
+    try:  # GNOME: mark it trusted so it launches on double-click
+        subprocess.run(["gio", "set", target, "metadata::trusted", "true"], capture_output=True, timeout=5)
+    except Exception:
+        _log_exc("_ncz_write_open_shortcut")
+    return target
+
+def _ncz_shortcut_done(parent, path, note=""):
+    QMessageBox.information(parent, "Desktop Shortcut", f"Shortcut created:\n{path}" + (("\n\n" + note) if note else ""))
+
+# 1. library cards (uninstalled and web games have no exe)
+_ncz_prev_create_game_shortcut = create_game_shortcut
+
+def create_game_shortcut(app, title, exe, compat_tool="", fallback_icon="", launch_args=None):
+    if exe and os.path.exists(exe):
+        return _ncz_prev_create_game_shortcut(app, title, exe, compat_tool, fallback_icon, launch_args)
+    try:
+        icon = ""
+        try:        # the same icon the Library list shows for this game
+            win = getattr(QApplication.instance(), "_ncz_main_window", None) or app
+            want = _norm_title(title)
+            card = next((c for _n, items in _sv_groups(win) for c, t in items if _norm_title(t) == want), None)
+            icon = _sc_sidebar_icon_file(win, card, title) if card is not None else ""
+        except Exception:
+            _log_exc("shortcut sidebar icon")
+        path = _ncz_write_open_shortcut(title, title, fallback_icon, True, icon)
+        _ncz_shortcut_done(app, path, "It opens the launcher, which starts the game (or offers to install it if it isn't installed).")
+    except Exception as e:
+        QMessageBox.warning(app, "Desktop Shortcut", f"Couldn't create the shortcut: {e}")
+
+# 2. web games only had "Add to Steam" in their menu
+_ncz_prev_as_add_menu = _as_add_menu
+
+def _as_add_menu(app, card, title, exe_fn, cover="", key=None):
+    _ncz_prev_as_add_menu(app, card, title, exe_fn, cover, key)
+    try:
+        more = card.findChild(QPushButton, "MoreButton") if card is not None else None
+        menu = more.menu() if more else None
+        if menu is None or any(a.text() == "Create Desktop Shortcut" for a in menu.actions()):
+            return
+        act = menu.addAction("Create Desktop Shortcut")
+        act.setToolTip("Put a shortcut that starts this game on your desktop")
+        act.triggered.connect(lambda _c=False: create_game_shortcut(app, title, exe_fn() or "", "", cover))
+    except Exception:
+        _log_exc("_as_add_menu shortcut")
+
+# 3. what the shortcut does when it reaches the launcher
+_ncz_prev_launch_requested = _ncz_launch_requested
+
+def _ncz_open_target(app, payload, tries=0):
+    """Store / Fangames shortcut: start the game if it is in the library, offer to install it if it isn't installed,
+    otherwise open its page."""
+    try:
+        kind, ident, name = payload[len(_NCZ_OPEN_PREFIX):].split(":", 2)
+    except ValueError:
+        return
+    retry = lambda: QTimer.singleShot(500, lambda: _ncz_launch_requested(app, payload, tries + 1))
+    window = getattr(app, "_ncz_main_window", None)
+    if window is None:
+        if tries < 60:
+            retry()
+        return
+    card = _ncz_find_card(window, name)
+    if card is None and tries < 12:        # the library is still being built
+        retry()
+        return
+    if card is not None:
+        btn = _remote_play_button(card)
+        if btn is not None:
+            if not _ncz_is_running(name):
+                btn.click()
+            return
+        ib = _ncz_install_button(card)
+        if ib is not None:
+            _ncz_offer_install(window, card, name, ib)
+            return
+    _ncz_show_main(window)
+    gid = int(ident)
+    if kind == "fan":
+        link, tags = "", ()
+        for g in load_fan_games():
+            if g[0] == gid:
+                link, tags = g[2], g[3]
+                break
+        window.fan_detail_page.show_game(gid, name, "", link, tags)
+        window.fan_detail_page.set_in_library(gid in window.fan_lib_cards)
+        window.pages.setCurrentWidget(window.fan_detail_page)
+    else:
+        window.open_store_game(gid, name, "")
+
+def _ncz_launch_requested(app, title, tries=0):
+    try:
+        if str(title).startswith(_NCZ_OPEN_PREFIX):
+            return _ncz_open_target(app, title, tries)
+        window = getattr(app, "_ncz_main_window", None)
+        if window is not None and tries >= 4 and not _ncz_is_running(title):     # the library had time to build
+            card = _ncz_find_card(window, title)
+            if card is not None and _remote_play_button(card) is None:
+                ib = _ncz_install_button(card)
+                if ib is not None:                 # in the library but not installed
+                    return _ncz_offer_install(window, card, title, ib)
+    except Exception:
+        _log_exc("_ncz_launch_requested")
+    return _ncz_prev_launch_requested(app, title, tries)
+
+# 4. Store / Fangames cards: right-click -> Create Desktop Shortcut
+def _ncz_store_kind(widget):
+    w = widget.parent()
+    while w is not None:
+        if isinstance(w, FanGamesPage):
+            return "fan"
+        w = w.parent()
+    return "steam"
+
+def _ncz_make_store_shortcut(parent, kind, appid, title, cover="", hide_cover=False):
+    try:
+        path = _ncz_write_open_shortcut(title, f"{_NCZ_OPEN_PREFIX}{kind}:{appid}:{title}", cover, not hide_cover)
+        _ncz_shortcut_done(parent, path, "It opens the launcher on this game (starts it if it is in your library).")
+    except Exception as e:
+        QMessageBox.warning(parent, "Desktop Shortcut", f"Couldn't create the shortcut: {e}")
+
+def _ncz_store_card_menu(self, event):
+    menu = QMenu(self)
+    act = menu.addAction("Create Desktop Shortcut")
+    if menu.exec(event.globalPos()) is act:
+        _ncz_make_store_shortcut(self.window(), _ncz_store_kind(self), self.appid, self.title, self.cover_path,
+                                 bool(self.nsfw and not nsfw_revealed()))
+
+StoreCard.contextMenuEvent = _ncz_store_card_menu
+
+# 5. ... and a button on the Store / Fangames game page
+_ncz_prev_detail_init = StoreDetailPage.__init__
+
+def _ncz_layout_holding(layout, widget):
+    for i in range(layout.count()):
+        item = layout.itemAt(i)
+        if item.widget() is widget:
+            return layout
+        sub = item.layout()
+        if sub is not None:
+            found = _ncz_layout_holding(sub, widget)
+            if found is not None:
+                return found
+    return None
+
+def _ncz_detail_init(self, *a, **kw):
+    _ncz_prev_detail_init(self, *a, **kw)
+    try:
+        lay = _ncz_layout_holding(self.layout(), self.lib_btn)
+        if lay is None or not hasattr(lay, "insertWidget"):
+            return
+        btn = QPushButton("Create Desktop Shortcut")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFixedHeight(38)
+        btn.clicked.connect(lambda _c=False: _ncz_make_store_shortcut(
+            self.window(), "fan" if isinstance(self, FanDetailPage) else "steam", self._appid, self._title,
+            self._cover_path, bool(getattr(self, "_cover_nsfw", False) and not nsfw_revealed())))
+        lay.insertWidget(max(0, lay.count() - 1), btn)      # before the trailing stretch
+    except Exception:
+        _log_exc("_ncz_detail_init")
+
+StoreDetailPage.__init__ = _ncz_detail_init
+
+
+
+# ── Games installed by Steam and added to the launcher: start them through Steam ──
+# Many Steam games close at once when their .exe is started directly (they check that Steam started them and hand
+# over to it). When the exe sits in <Steam library>/steamapps/common/<installdir>/ and that library has the game's
+# appmanifest_<appid>.acf, the launcher asks Steam to start it (steam://rungameid/<appid>) instead of running the exe.
+def _ncz_steam_appid_for_exe(exe):
+    """The Steam appid of the game whose install folder holds `exe`, or 0 when it isn't inside a Steam library."""
+    try:
+        parts = os.path.abspath(exe).replace("\\", "/").split("/")
+        low = [x.lower() for x in parts]
+        i = max(k for k in range(1, len(low) - 2) if low[k] == "common" and low[k - 1] == "steamapps")
+        apps = os.sep.join(parts[:i])
+        installdir = parts[i + 1].lower()
+        for fn in os.listdir(apps):
+            if fn.startswith("appmanifest_") and fn.endswith(".acf") and fn[12:-4].isdigit():
+                with open(os.path.join(apps, fn), encoding="utf-8", errors="replace") as f:
+                    m = re.search(r'"installdir"\s+"([^"]+)"', f.read())
+                if m and m.group(1).lower() == installdir:
+                    return int(fn[12:-4])
+    except (ValueError, OSError, IndexError):      # expected: not a Steam folder
+        pass
+    return 0
+
+def _ncz_steam_run(appid, args=None):
+    """Asks the Steam client to start the game. True when the request was handed over."""
+    url = f"steam://rungameid/{appid}"
+    if args:
+        text = args if isinstance(args, str) else subprocess.list2cmdline([str(a) for a in args])
+        if text.strip():
+            url = f"steam://run/{appid}//{urllib.parse.quote(text.strip(), safe='')}/"
+    try:
+        from PyQt6.QtGui import QDesktopServices    # lazy: saves memory/startup until used
+        from PyQt6.QtCore import QUrl
+        return bool(QDesktopServices.openUrl(QUrl(url)))
+    except Exception:
+        _log_exc("_ncz_steam_run")
+        return False
+
+_ncz_prev_launch_exe_steam = _launch_exe
+
+def _launch_exe(app, exe, compat_tool="", d3d="", args=None):
+    try:
+        appid = _ncz_steam_appid_for_exe(exe) if exe and os.path.exists(exe) else 0
+        if appid and _ncz_steam_run(appid, args):
+            _ncz_log(f"launch: {exe} is Steam game {appid}, started through Steam")
+            try:
+                QTimer.singleShot(4000, lambda: _overlay_game_launched(exe))     # overlay / "playing" status find the process
+            except Exception:
+                _log_exc("_launch_exe steam overlay")
+            return
+    except Exception:
+        _log_exc("_launch_exe steam")
+    return _ncz_prev_launch_exe_steam(app, exe, compat_tool, d3d, args)
+
+# desktop shortcuts that start the exe themselves (`--game-exe`)
+_ncz_prev_spawn_game_exe = _ncz_spawn_game_exe
+
+def _ncz_spawn_game_exe(exe, args=""):
+    try:
+        appid = _ncz_steam_appid_for_exe(exe) if exe and os.path.isfile(exe) else 0
+        if appid and _ncz_steam_run(appid, args):
+            return True
+    except Exception:
+        _log_exc("_ncz_spawn_game_exe steam")
+    return _ncz_prev_spawn_game_exe(exe, args)
+
 
 
 if __name__ == "__main__":

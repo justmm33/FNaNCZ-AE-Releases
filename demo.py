@@ -76,6 +76,10 @@ HANDLE_TEXT = "@jsmm33"
 NCZ_HOST = "https://ncz-file-hosting.pages.dev"       # NCZ file hosting (replaces the old GitHub repo, same folder layout)
 NCZ_REPO = "ncz-launcher"
 NCZ_KEY = "cc804fcd25417d26275c2ba7"
+# TEMPORARY SWITCH: until 02:00 in Alexandria (UTC+2) on 1 Dec 2026 = 00:00 UTC the launcher is downloaded from this GitHub
+# repo; after that it goes back to NCZ file hosting by itself.
+GITHUB_REPO = "justmm33/FNaNCZ-AE-Releases"
+GITHUB_UNTIL = 1796083200          # 2026-12-01 00:00:00 UTC
 LAUNCHER_FILES = ("main.py", "overlay.py", "controller_input.py", "controller_bridge.py","fan_games.csv","gamejolt_scraper.py")
 # Also downloaded (the `ncz-gm` command line), but the sign-in never fails if the repo doesn't have it. When it is
 # missing locally it is fetched on every start, even with Automatic Updates off.
@@ -1070,9 +1074,40 @@ def send_ban_webhook(user_id):
 
 
 # ------------------------------------------------------------------------------------------------ NCZ file hosting download
+def _on_github():
+    return time.time() < GITHUB_UNTIL
+
+
+def _host_name():
+    return "GitHub" if _on_github() else "NCZ file hosting"
+
+
 def _host_url(path):
-    """Download link of a file in the hosted repo."""
-    return f"{NCZ_HOST}/api/d/{NCZ_REPO}/{urllib.parse.quote(path.lstrip('/'), safe='/')}?k={NCZ_KEY}"
+    """Download link of a file in the hosted repo (GitHub until the switch time, NCZ file hosting after)."""
+    path = path.lstrip('/')
+    if _on_github():
+        return f"https://raw.githubusercontent.com/{GITHUB_REPO}/HEAD/{urllib.parse.quote(path, safe='/')}"
+    return f"{NCZ_HOST}/api/d/{NCZ_REPO}/{urllib.parse.quote(path, safe='/')}?k={NCZ_KEY}"
+
+
+def _github_tree(timeout=30):
+    """[(path, size, sha)] for every file of the GitHub repo (one API call; the sha is the change stamp)."""
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/git/trees/HEAD?recursive=1"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "NCZ-Games-Launcher",
+                                                   "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 429):
+            raise CloudError("GitHub is limiting this connection right now. Try again in a few minutes.")
+        raise CloudError(f"GitHub error: HTTP {e.code}")
+    except (urllib.error.URLError, OSError):
+        raise CloudError("Couldn't reach GitHub. Check your internet connection.")
+    except ValueError:
+        raise CloudError("GitHub sent an unreadable answer.")
+    return [(str(t["path"]), int(t.get("size", 0) or 0), str(t.get("sha", "")))
+            for t in data.get("tree", []) if t.get("type") == "blob" and t.get("path")]
 
 
 def _host_open(url, timeout=30):
@@ -1081,14 +1116,14 @@ def _host_open(url, timeout=30):
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         if e.code == 429:
-            raise CloudError("NCZ file hosting is limiting this connection right now. Try again in a few minutes.")
+            raise CloudError(f"{_host_name()} is limiting this connection right now. Try again in a few minutes.")
         if e.code in (401, 403):
-            raise CloudError("NCZ file hosting refused the access key.")
+            raise CloudError(f"{_host_name()} refused the access key.")
         if e.code == 404:
-            raise CloudError(f"Not found on NCZ file hosting ({NCZ_REPO}).")
-        raise CloudError(f"NCZ file hosting error: HTTP {e.code}")
+            raise CloudError(f"Not found on {_host_name()}.")
+        raise CloudError(f"{_host_name()} error: HTTP {e.code}")
     except (urllib.error.URLError, OSError):
-        raise CloudError("Couldn't reach NCZ file hosting. Check your internet connection.")
+        raise CloudError(f"Couldn't reach {_host_name()}. Check your internet connection.")
 
 
 def _host_list_dir(folder="", timeout=30):
@@ -1119,6 +1154,8 @@ def _host_list_dir(folder="", timeout=30):
 def host_tree(timeout=30, descend=None):
     """[(path, size, uploaded)] for the files of the hosted repo, walking sub folders. descend(folder) says which sub
     folders to open (default: only assets/), so the update check doesn't list build/, nightly/ ... every time."""
+    if _on_github():
+        return _github_tree(timeout)
     if descend is None:
         descend = lambda f: f == ASSETS_PREFIX.strip("/") or f.startswith(ASSETS_PREFIX)
     out, seen, queue = [], set(), [""]
@@ -1145,7 +1182,7 @@ def list_launcher_files():
     blobs = {p: (s, u) for p, s, u in host_tree()}
     missing = [f for f in LAUNCHER_FILES if f not in blobs]
     if missing:
-        raise CloudError("Not found on NCZ file hosting: " + ", ".join(missing))
+        raise CloudError(f"Not found on {_host_name()}: " + ", ".join(missing))
     return [(p, blobs[p][0], blobs[p][1]) for p in sorted(blobs)
             if p in LAUNCHER_FILES or p in OPTIONAL_FILES or p.startswith(ASSETS_PREFIX)]
 
