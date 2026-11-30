@@ -283,6 +283,7 @@ if sys.platform.startswith("win"):
 #   chess page: timers only while they have something to do
 #   memory: NCZ_MEMLOG=1 logging, free memory while hidden in the tray
 #   Big Picture: startup animation
+#   Xbox controller icons (outlined) in the Big Picture hint bar and the Controller Remap dialog
 #   Settings: choose / add / remove startup animations
 
 # ── Logging for former debug prints and swallowed errors (defined first: any later code may call them) ──
@@ -30178,7 +30179,7 @@ class _ControllerRemapDialog(QDialog):
                 cb.setCurrentText(self.prof[iid])
                 cb.currentTextChanged.connect(lambda txt, k=iid: self._changed(k, txt))
                 self.combos[iid] = cb
-                grid.addWidget(QLabel(labels[iid]), r, 0)
+                grid.addWidget(self._input_label(iid, labels[iid]), r, 0)
                 grid.addWidget(cb, r, 1)
                 r += 1
         s = QLabel("MOUSE")
@@ -30208,6 +30209,26 @@ class _ControllerRemapDialog(QDialog):
         row.addStretch()
         row.addWidget(done)
         root.addLayout(row)
+
+    @staticmethod
+    def _input_label(iid, text):
+        """Controller icon + the input's name."""
+        w = QWidget()
+        w.setObjectName("Body")
+        hl = QHBoxLayout(w)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(10)
+        ic = QLabel()
+        ic.setFixedSize(34, 28)
+        ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pm = _pad_icon(_PAD_REMAP_ICON.get(iid, ""))
+        if pm is not None:
+            big = pm.scaled(68, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            big.setDevicePixelRatio(2.0)
+            ic.setPixmap(big)
+        hl.addWidget(ic)
+        hl.addWidget(QLabel(text), 1)
+        return w
 
     def _save(self):
         try:
@@ -33267,8 +33288,291 @@ class NczOsInstallDialog(QDialog):
         super().reject()
 
 
+# ── PC specs for Settings > About ──
+_ncz_hw_cache = {}
+
+_NCZ_HW_PS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1 Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed
+$vr = @{}
+Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' | ForEach-Object {
+  $p = Get-ItemProperty $_.PSPath
+  $m = $p.'HardwareInformation.qwMemorySize'
+  if ($m -is [byte[]]) { $b = New-Object byte[] 8; [Array]::Copy($m, $b, [Math]::Min(8, $m.Length)); $m = [BitConverter]::ToUInt64($b, 0) }
+  if ($p.DriverDesc -and $m) { $vr[[string]$p.DriverDesc] = [double]$m }
+}
+$gpu = @(Get-CimInstance Win32_VideoController | ForEach-Object {
+  $v = [double]$_.AdapterRAM
+  if ($vr.ContainsKey([string]$_.Name)) { $v = $vr[[string]$_.Name] }
+  [pscustomobject]@{ Name = $_.Name; Vram = $v; Driver = $_.DriverVersion } })
+$ram = @(Get-CimInstance Win32_PhysicalMemory | Select-Object Capacity,Speed,ConfiguredClockSpeed,SMBIOSMemoryType)
+$bb = Get-CimInstance Win32_BaseBoard | Select-Object -First 1 Manufacturer,Product
+$disks = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID,Size,FreeSpace)
+[pscustomobject]@{ cpu = $cpu; gpu = $gpu; ram = $ram; bb = $bb; disks = $disks } | ConvertTo-Json -Depth 4 -Compress
+"""
+
+
+def _hw_gb(nbytes):
+    try:
+        g = float(nbytes) / 1024 ** 3
+        if g >= 1000:
+            return ("%.2f TB" % (g / 1024)).replace(".00 TB", " TB")
+        if g >= 1:
+            return ("%.0f GB" % g) if abs(g - round(g)) < 0.05 else ("%.1f GB" % g)
+        return "%.0f MB" % (float(nbytes) / 1024 ** 2)
+    except Exception:
+        return ""
+
+
+def _hw_list(v):
+    if v is None:
+        return []
+    return v if isinstance(v, list) else [v]
+
+
+_NCZ_TIERS = ("Low", "Medium", "High")
+_NCZ_TIER_COLORS = ("#e5675f", "#e6b53c", "#4cc38a")
+
+
+def _ncz_gpu_tier(name):
+    """0 = low (integrated graphics, 2000-2015 cards), 1 = medium (GTX 10 / 16, RTX 20, RTX 3050-3070 class),
+    2 = high (RTX 3080+, RTX 40 / 50, RX 7000 / 9000 class). None when the name isn't recognised."""
+    n = " " + re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", (name or "").lower())) + " "
+    if re.search(r" (microsoft basic|virtual|vmware|virtualbox|parsec|remote display|llvmpipe|swiftshader) ", n):
+        return None
+    m = re.search(r" apple m(\d)( pro| max| ultra)?", n)
+    if m:
+        return 2 if m.group(2) else 1
+    m = re.search(r" arc (?:pro )?([ab])(\d{3})", n)
+    if m:
+        return 2 if m.group(1) == "b" else (0 if int(m.group(2)) < 580 else 1)
+    if " arc graphics " in n:
+        return 0
+    if re.search(r" (uhd|iris|hd graphics|intel r graphics|intel graphics|xe graphics|gma) ", n) or " intel " in n and " graphics " in n:
+        return 0
+    if " rtx pro " in n:
+        return 2
+    if re.search(r" rtx a\d", n):
+        return 1
+    m = re.search(r" rtx (\d{4})(?!\d)", n)
+    if m:
+        v = int(m.group(1))
+        if v >= 5000:
+            return 2
+        if v >= 4000:
+            return 1 if v == 4050 else 2
+        if v >= 3000:
+            return 2 if v >= 3080 else 1
+        return 1
+    m = re.search(r" gtx (\d{3,4})(?!\d)", n)
+    if m:
+        return 1 if int(m.group(1)) >= 1000 else 0
+    if re.search(r" (gt \d{3,4}|geforce \d{3,4}|mx ?\d{3}|\d{3}mx|quadro|nvs|tesla|gtx titan|geforce g\d+) ", n) or re.search(r" gt \d", n):
+        return 0
+    m = re.search(r" rx (\d{4})(?!\d)", n)
+    if m:
+        v = int(m.group(1))
+        if v >= 7000:
+            return 2
+        if v >= 6000:
+            return 2 if v >= 6800 else 1
+        return 1
+    m = re.search(r" rx (\d{3})(?!\d)", n)
+    if m:
+        return 0 if int(m.group(1)) in (540, 550) else 1
+    if " rx vega " in n or " radeon vii " in n:
+        return 1
+    m = re.search(r" vega (\d+)", n)
+    if m:
+        return 1 if int(m.group(1)) >= 56 else 0
+    if re.search(r" radeon (tm )?graphics | radeon \d{3}m | radeon (hd|r[3579]) | radeon vega | radeon pro ", n) or " ati " in n:
+        return 0
+    return None
+
+
+def _ncz_rate_pc(gpu_names, ram_gb):
+    """('Medium', colour, reason) from the best graphics card, lowered when there is very little RAM."""
+    tiers = [t for t in (_ncz_gpu_tier(g) for g in gpu_names) if t is not None]
+    if not tiers:
+        return None
+    best = max(tiers)
+    gname = next(g for g in gpu_names if _ncz_gpu_tier(g) == best)
+    reason = "Based on %s" % re.sub(r"\s+", " ", gname)
+    if ram_gb and ram_gb < 7.5 and best > 0:
+        best, reason = 0, reason + "; under 8 GB of RAM lowers it to Low"
+    elif ram_gb and ram_gb < 11.5 and best > 1:
+        best, reason = 1, reason + "; under 12 GB of RAM caps it at Medium"
+    return _NCZ_TIERS[best], _NCZ_TIER_COLORS[best], reason
+
+
+def _ncz_hw_collect():
+    """[(label, value)] describing this PC (best effort, may take a few seconds: call it from a thread)."""
+    rows = []
+    cpu_name, cores, threads, mhz = "", 0, 0, 0
+    gpus, ram_line, board, disks = [], "", "", []
+    try:
+        import psutil    # lazy: saves memory/startup until used
+    except Exception:
+        psutil = None
+    ram_total = 0
+    try:
+        if psutil:
+            ram_total = psutil.virtual_memory().total
+            cores = psutil.cpu_count(logical=False) or 0
+            threads = psutil.cpu_count(logical=True) or 0
+    except Exception:
+        pass
+    if not threads:
+        threads = os.cpu_count() or 0
+    try:
+        if sys.platform.startswith("win"):
+            out = _run_quiet(["powershell", "-NoProfile", "-Command", _NCZ_HW_PS], timeout=30)
+            d = json.loads(out) if out else {}
+            c = d.get("cpu") or {}
+            cpu_name = str(c.get("Name") or "").strip()
+            cores = int(c.get("NumberOfCores") or cores or 0)
+            threads = int(c.get("NumberOfLogicalProcessors") or threads or 0)
+            mhz = int(c.get("MaxClockSpeed") or 0)
+            for g in _hw_list(d.get("gpu")):
+                n = str(g.get("Name") or "").strip()
+                if not n or re.search(r"Remote Display|Basic Render|Virtual Display|Parsec|Meta Virtual|Indirect Display", n, re.I):
+                    continue
+                gpus.append((n, float(g.get("Vram") or 0), str(g.get("Driver") or "")))
+            sticks = _hw_list(d.get("ram"))
+            if sticks:
+                tot = sum(float(s.get("Capacity") or 0) for s in sticks)
+                ddr = {20: "DDR", 21: "DDR2", 24: "DDR3", 26: "DDR4", 34: "DDR5"}.get(int(sticks[0].get("SMBIOSMemoryType") or 0), "")
+                spd = int(sticks[0].get("ConfiguredClockSpeed") or sticks[0].get("Speed") or 0)
+                ram_total = tot or ram_total
+                ram_line = " ".join(x for x in (_hw_gb(tot), ddr, ("@ %d MHz" % spd) if spd else "") if x)
+                ram_line += " (%d stick%s)" % (len(sticks), "" if len(sticks) == 1 else "s")
+            b = d.get("bb") or {}
+            board = " ".join(str(x) for x in (b.get("Manufacturer"), b.get("Product")) if x).strip()
+            for dk in _hw_list(d.get("disks")):
+                if dk.get("Size"):
+                    disks.append(("Drive %s" % dk.get("DeviceID"), "%s, %s free" % (_hw_gb(dk["Size"]), _hw_gb(dk.get("FreeSpace") or 0))))
+        elif sys.platform.startswith("linux"):
+            sp = get_system_specs()
+            cpu_name = sp.get("cpu", "")
+            names = [x.strip() for x in (sp.get("gpu") or "").split(" | ") if x.strip()]
+            vr = []
+            smi = _run_quiet(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"])
+            nv = []
+            for line in smi.splitlines():
+                parts = [x.strip() for x in line.split(",")]
+                if len(parts) >= 2 and parts[1].replace(".", "").isdigit():
+                    nv.append((parts[0], float(parts[1]) * 1024 ** 2, parts[2] if len(parts) > 2 else ""))
+            import glob as _hw_glob    # lazy: saves memory/startup until used
+            for f in sorted(_hw_glob.glob("/sys/class/drm/card[0-9]/device/mem_info_vram_total")):
+                try:
+                    with open(f, encoding="utf-8") as fh:
+                        vr.append(float(fh.read().strip()))
+                except Exception:
+                    pass
+            amd = list(vr)
+            for n in names:
+                v, drv = 0.0, ""
+                hit = next((x for x in nv if n.lower() in x[0].lower() or x[0].lower() in n.lower()), None)
+                if hit:
+                    v, drv = hit[1], hit[2]
+                elif amd and re.search(r"Radeon|AMD|ATI", n, re.I):
+                    v = amd.pop(0)
+                gpus.append((n, v, drv))
+            try:
+                with open("/sys/class/dmi/id/board_vendor", encoding="utf-8") as fh:
+                    bv = fh.read().strip()
+                with open("/sys/class/dmi/id/board_name", encoding="utf-8") as fh:
+                    bn = fh.read().strip()
+                board = (bv + " " + bn).strip()
+            except OSError:
+                pass
+            try:
+                with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if line.lower().startswith("cpu mhz"):
+                            mhz = max(mhz, int(float(line.split(":", 1)[1])))
+            except Exception:
+                pass
+            if psutil:
+                try:
+                    f = psutil.cpu_freq()
+                    if f and f.max:
+                        mhz = int(f.max)
+                except Exception:
+                    pass
+            seen_disks = set()
+            for mp in ("/", GAMES_DIR):
+                try:
+                    probe = mp
+                    while probe and not os.path.exists(probe):
+                        probe = os.path.dirname(probe)
+                    u = shutil.disk_usage(probe or "/")
+                    if u.total in seen_disks:                    # the games folder is on the same disk
+                        continue
+                    seen_disks.add(u.total)
+                    disks.append(("Drive /" if mp == "/" else "Games folder", "%s, %s free" % (_hw_gb(u.total), _hw_gb(u.free))))
+                except Exception:
+                    pass
+        elif sys.platform == "darwin":
+            cpu_name = _run_quiet(["sysctl", "-n", "machdep.cpu.brand_string"])
+            gpu_out = _run_quiet(["system_profiler", "SPDisplaysDataType"], timeout=15)
+            for m in re.finditer(r"Chipset Model:\s*(.+)", gpu_out):
+                gpus.append((m.group(1).strip(), 0.0, ""))
+    except Exception:
+        _log_exc("_ncz_hw_collect")
+    if not cpu_name:
+        cpu_name = platform.processor() or ""
+    cpu_name = re.sub(r"\s+", " ", cpu_name).strip()
+    rows.append(("CPU", cpu_name or "Unknown"))
+    cc = []
+    if cores:
+        cc.append("%d core%s" % (cores, "" if cores == 1 else "s"))
+    if threads:
+        cc.append("%d thread%s" % (threads, "" if threads == 1 else "s"))
+    if mhz:
+        cc.append("up to %.2f GHz" % (mhz / 1000.0))
+    if cc:
+        rows.append(("Cores / threads", ", ".join(cc)))
+    hidden = [("Architecture", platform.machine() or "Unknown", False)]      # only in "Copy specs", to keep the panel short
+    if gpus:
+        for i, g in enumerate(gpus):                        # every row is a single line so the panel stays even
+            sfx = "" if len(gpus) == 1 else " %d" % (i + 1)
+            vr = (" (%s VRAM)" % _hw_gb(g[1])) if g[1] >= 128 * 1024 ** 2 else ""
+            rows.append(("GPU" + sfx, re.sub(r"\s+", " ", g[0]) + vr))
+            if g[2]:
+                hidden.append(("GPU driver" + sfx, g[2], False))
+    else:
+        rows.append(("GPU", "Unknown"))
+    if not ram_line and ram_total:
+        ram_line = _hw_gb(ram_total)
+    rows.append(("RAM", ram_line or "Unknown"))
+    try:
+        rate = _ncz_rate_pc([g[0] for g in gpus], ram_total / 1024 ** 3 if ram_total else 0)
+    except Exception:
+        rate = None
+    rows.append(("Rating", rate[0], True, rate[1], rate[2]) if rate else ("Rating", "Unknown", True))
+    if board:
+        hidden.append(("Motherboard", board, False))
+    hidden.extend((l, v, False) for l, v in disks)
+    return rows + hidden
+
+
+def _ncz_hw_display():
+    try:
+        out = []
+        for s in QApplication.screens():
+            g = s.geometry()
+            dpr = s.devicePixelRatio()
+            hz = s.refreshRate()
+            out.append("%d\u00d7%d%s" % (round(g.width() * dpr), round(g.height() * dpr), (" @ %.0f Hz" % hz) if hz else ""))
+        return out
+    except Exception:
+        return []
+
+
 class NczAboutBox(QWidget):
-    """Settings > About: the wordmark, launcher version, operating system and the Install NCZ OS button (above Credits)."""
+    """Settings > About: the wordmark, launcher version, operating system, PC specs and the Install NCZ OS button (above Credits)."""
+    specs_ready = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
@@ -33297,6 +33601,39 @@ class NczAboutBox(QWidget):
             r.addWidget(v)
             il.addLayout(r)
         lay.addWidget(info)
+        # PC specs (CPU, GPU, VRAM, RAM...): detected in a thread because PowerShell / lspci can take a few seconds
+        self._specs_lay = QVBoxLayout()                      # the PC spec rows live in the same panel, under the OS row
+        self._specs_lay.setSpacing(10)
+        il.addLayout(self._specs_lay)
+        self._specs_wait = QLabel("Detecting hardware...")
+        self._specs_wait.setObjectName("RowDesc")
+        self._specs_lay.addWidget(self._specs_wait)
+        self._specs_rows = []
+        self._specs_text = ""
+        cb_row = QHBoxLayout()
+        cb_row.addStretch(1)
+        self._copy_btn = QPushButton("Copy specs")
+        self._copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._copy_btn.setEnabled(False)
+        self._copy_btn.clicked.connect(self._copy_specs)
+        cb_row.addWidget(self._copy_btn)
+        il.addLayout(cb_row)
+        self.specs_ready.connect(self._fill_specs)
+        if _ncz_hw_cache.get("rows"):
+            self._fill_specs(_ncz_hw_cache["rows"])
+        else:
+            def _work():
+                try:
+                    rows = _ncz_hw_collect()
+                except Exception:
+                    _log_exc("NczAboutBox specs")
+                    rows = [("CPU", "Unknown")]
+                _ncz_hw_cache["rows"] = rows
+                try:
+                    self.specs_ready.emit(rows)
+                except RuntimeError:                         # the page was closed meanwhile
+                    pass
+            threading.Thread(target=_work, daemon=True).start()
         self.refresh_wordmark()
         try:
             _theme_listeners.append(self._theme_changed)     # recolour the wordmark when the accent / theme changes
@@ -33327,6 +33664,57 @@ class NczAboutBox(QWidget):
         row.addLayout(txt, 1)
         row.addWidget(self.install_btn)
         lay.addWidget(inst)
+
+    def _fill_specs(self, rows):
+        try:
+            rows = list(rows)
+            for i, d_ in enumerate(_ncz_hw_display()):
+                rows.append(("Display" if i == 0 and len(QApplication.screens()) == 1 else "Display %d" % (i + 1), d_, False))
+            self._specs_wait.hide()
+            for r in self._specs_rows:
+                self._specs_lay.removeItem(r)
+                for i in reversed(range(r.count())):
+                    w = r.itemAt(i).widget()
+                    if w is not None:
+                        w.deleteLater()
+            self._specs_rows = []
+            lines = []
+            for row in rows:
+                name, value = row[0], row[1]
+                if len(row) > 2 and not row[2]:                  # detail rows: copied, not shown
+                    lines.append("%s: %s" % (name, value))
+                    continue
+                r = QHBoxLayout()
+                n = QLabel(name)
+                n.setObjectName("RowTitle")
+                v = QLabel(value)
+                v.setStyleSheet("font-weight:600;" + (" color:%s;" % row[3] if len(row) > 3 else ""))
+                if len(row) > 4:
+                    v.setToolTip(row[4])
+                v.setWordWrap(True)
+                v.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                v.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                r.addWidget(n)
+                r.addSpacing(16)
+                r.addStretch(1)
+                r.addWidget(v, 1)
+                self._specs_lay.addLayout(r)
+                self._specs_rows.append(r)
+                lines.append("%s: %s%s" % (name, value.replace("\n", " | "), (" (%s)" % row[4]) if len(row) > 4 else ""))
+            self._specs_text = "\n".join(["NCZ Launcher %s" % NCZ_LAUNCHER_VERSION, "OS: %s" % _ncz_os_name()] + lines)
+            self._copy_btn.setEnabled(True)
+        except RuntimeError:                                 # the widget is gone
+            pass
+        except Exception:
+            _log_exc("NczAboutBox._fill_specs")
+
+    def _copy_specs(self):
+        try:
+            QApplication.clipboard().setText(self._specs_text)
+            self._copy_btn.setText("Copied!")
+            QTimer.singleShot(1500, lambda: self._copy_btn.setText("Copy specs"))
+        except RuntimeError:
+            pass
 
     def _theme_changed(self):
         try:
@@ -49439,6 +49827,151 @@ def assess_requirements(reqs, platforms, system):
     return verdict, color, notes
 
 
+# ── Xbox controller icons (outlined) ──
+# Used by the Big Picture hint bar and the Controller Remap dialog. White art on transparent, 96 px, embedded so the
+# launcher stays one file. _pad_draw_hint() paints "A  Launch      B  Back" with the button letters swapped for icons.
+_PAD_ICONS_B64 = {
+    "A": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAQAAABIkb+zAAAEGklEQVR42uVc3ZmrIBA9m28boAVa4JbALYEWbCEt5JbglpCUEEuIJWgJWgL3IQZBMUEdEmXl24c1CnPmD5wZ+NIgvBgEBDg4OBiY9UuLFjVq1ChRoqUb8kvTEC4hISACny9RokBBAWQtAA4FFUz4GMgFF9SrKNDLm9JXTXFdtVpOxVIJZDiCe+7XprVojYowMLDONvjEe//w8y4JZLoacbHSuVaaB73PtdK5t49sPjVzX5CjgSt90mKR+IU+eXqT8QAwfabU3klLOmsWA4DSzWAYsZr4XhYua5pwxoQOkQ84T0d8D8KVRE4HgOubo6WKnPheyrZN3EKcQojZNg5fWDTy73aWO6ok1wJQ87ojaS7L1BoAmSNQ9hby73KwlTZbCiBzfA7e3M5hEMKU5/R28qGhTyGKNK2H/XX8CPnQ0EeLCjkHALfM6HPkuxAav1P1v1Z9WHn8ilSFAsg/aLrPzTkPAaAsx4mNtNu0MY89cGN0jm0GwBOqpsUlN0O+6xXPzwDIuWvBN7bcz1q/92k2Rz40jBpVUwCy0AXUh5ryLS18/L9uknxomE+eygeg57/YLAAxlsGe+O+Vwdj/iE0DEENf9IjMXSG7aOUfkqDxOF5a4kLS863rucDfPjLHif2P9MZABbEv4hoah45fjyj+hYj/4XfnXhcTcVUABgB+iLIOcsbd+dePwxANzYiFzCcD6YzYkNldhaQJcZcR+U8ng9KkRCQcAEVUBaJUosIFIIgBiEE2zP8LBQAB2BZAraH3kMDR+Z8TfeAYmg+GKzVR8lOM8pEgl0FrrEDYABBhDhgCoLICCwAnBuBaQIvWgUANgFMDEE5+vuhg2Hllvm0AcqBAY+8mqQEwYxj0AIpoAEwGmhYAG1nAvecyJgAQAvBZwNAKGIkrNdQeKKttvBYQS4neAKDYGwC/BYytwFU0MgAsmgLFsALWA2gjAbhMqBONEhnfGQ9A/UQehAC+UXdz8dopfrhIuL1wt+3K0To2ffeTMvF3GHsxYxQ0AA7RACwJvCwCUBIBEBGfngZQUn1Sitm1ipzmk/IbLcqOH3JFXE4MPFD9cqUkVizgpTVZWtmnNXkxt2Qse1k4sG40i2I7XFoR5K+eqYcY1CcuH63qQ9E0ocVQ0hoSKxiFFvulliJxoeWToCDFfKzs5eLBWbdkxMvoqYjaOgCZs9oiSHCwYAcpBtWhBAmOYfLstghApRvzd36RpOufXFaFd3OTkbtP8iWTZk0g0d176e2XGjSJFnvsvtwmgYKn3ZecJVD0t/uyywQKXxMoPU6g+Ntd+G6j/F78sg0QCWxBSWATUALbsBLYCJfAVsQENoMmsR33rp+73hD9MOkdb0nvZ4cNHQrwK49lmNbeHR2M0SfbPnw0ya8/HGZcr/Lm43n+A6D59gj3obLNAAAAAElFTkSuQmCC",
+    "B": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAQAAABIkb+zAAAEEklEQVR42uVc25mrIBD+1y8N0AItsCWwJdCCLeSUkC3BLSEpIZYQS9AStATOQwwXxSwRNMrCUy7A/HMDhoEPiYiFgIGBgoKCgBi/dOjQoEGDChW6eEN+yDiEc3AwMM//V6hQoowBJBQAhYDwJnwM5IILmiAK5Pwq5FXGKFcp5lMxVwI5jqCO7xtVO3RKRQgISG8bdKLdN37WkkAu6xEXa1lIIalXeyqFLJx95K9T82oDPhq4lifJZomfyZOjN74cACLPMbV30pLOkiwBQMh2MAwLJl7LwmZN688Y3yGKAefjEa9B2JIo4gGg8mZpqYhOvJayaRM3H6fgY7atxReyGPl3OyssVeKhAMRr3UWpNstECIDcEihZhfy7HEylzecCyC2fg5Xr2Q+Cn/KcVicfEvLko0jTeqjL8S3kQ0IeDSr4KwCoYUbvI9+G0LqdqrtZ/WblcStS7QugeKPpPjfnwgeAMBwnNlJv08Y89sCt0jmyGQBPqJoWF98M+bZXPD8DwF9dC65YCzdr3d6n3Rz5kFBqVE8ByH0XUG+qwrW0cPH/uknyIaG2PLULgOY/2ywANpbBnvjvlMHY/7BNA2BDX/SIzF3B+2jl5+woaf7093tkOjyce+sjsSW+dGSORvA/hUcUtJWFZ/TOxxdRrULHCP6/8Azlhu+sW3OhnwEARC+eHyxfCK6zw/E2lQIAsv5c5V4uWKcUQa0fVDKQOwCuzKxaCQBTY847FnkciXDgYAAoI5J4saRJwAY+SgSNVva9cVwOgFKgmADKkTpWluKwwN7zRy+ZYQFlVFOd0typ318DoKwgU+Q3MQ8/HX11EfvvlBUwE8CeigGA7hoAXQoA2TuAsb4LC1QTC8BBddtFBcCs02ACjtMTnzSfQQTR9gHFC2fzt3j7guyJ0JcqVb+Sj6Ki2er+4x8+YzJrfQBHnJ3ZErsBQCBwiwfhsJDnrgYrK6o2TfexikA7IBpA13+IC+BntLujuBljcNCguUA5/8zwqMvOxM0AEovSf5fpOW3hmXg4+4YxTK0flgKwdEkJQLVrAJUJgCxqxHFdhAGgUxD4wkbMf/2Hb+FqtukyYBEAZPT5aE1lYTsCDQBmuLSOupxurTqOkIaMVetQ9MEIUlCwiLE58stMHWOzVN4Xc9oKxEo+pMN3QGuhLeCxGn1s8PKVyP8KMuHc3JbaAMgKMijxGaSoOjhwARDxiEn023Yy6VYbVLgEW5nziGnHh3zJHLMmcNCtD8+2n2rQJprssft0mwQSnnafcpZA0t/u0y4TSHxNIPU4geRvc9LeSvo9+2MXIBK4gpLAJaAErmElcBEugauICVwGTeI6bgIXohO4kq5nhw09CvAnn2WY1t4dPYxhphC89WmSP/84zBDI6s/z/Ad9JsuqxVLABQAAAABJRU5ErkJggg==",
+    "X": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAQAAABIkb+zAAAEUklEQVR42uVcW6GjMBA9tw5iIRZYCayEWGAlsBJ6JVAJrYRWApWQSgAJsx8tj4SEpclQHjf80ULmzCszkwlfBMYhkCCBhISEgOj9UqPGAw88cMcdNd+UX8RDeIoUCZKJ/7/jjhtuHEBiAUgoqMmED4FccMEjigIKvxRdiWNcSYVTESqBDDmk4/6jvWrUrYoICIiXbUjPc984fUoCGekBFzUVpEhOel6SosL5jux9at59IB1MrOlISZD4Ezo63pbOB0DQmVN7vZZ0JjEHAEWVNU0STXwnC5M11XTGTJ2isDjPR3wHwpREwQdAUmloqWInvpNy3ybKKU5hitlWBl/EbOQ/7awwVCmNBaDeex3LZbJMxQDIDIGKj5D/lENfabNQAJnhc/Dh6zwNwjTlOX6cfBDoOEWR/HrYjXwR8kGgvEdF+g4A2TOj5cg3IVRup+p+TC+sPG5F0lMBFAua7rg5F1MAqJ7jxEqu0m/MQw9ctTonVgNghCq/uNLVkG96xfMYgPTdWPCDV+Fmrdv7VKsjH4RWjbQPQDY1gFroUq7QwsX/6yrJB6FNebQLQMf/ZLUAkqEMtsR/pwyG/idZNYDE9kVNZe6K9FWt/BVU3M2NKpuvxpb3KtY1TkHF3fJVib3hd1eZk5H+R1mVneN/U5TwpbKbS3YqlEf7f23VdYQjRDdHGb0e5ATCAQCgXuI5BRe5/1oqlTnUxxzfwXM1VKpGhQSLAWurxukLx+Ij3c6QxVOF1FjCEGwHypscxoeKupujHybFBnDlCI81G/8tivsTK7aQ11ZI5f0lTtoloW8B8QlMadWv3ffj1/oezR3fNMM6actAWkbHt9Y3Kpke2h3GB8N26w13aydt6EAv1n/CRkNtcmi33DgAAH8GAES7yrhWjFgAkhvAHTdjQVPWknZhmqcFYPhU5njxGVRUDqvgy870oY0PufoXbBkIIwh4MM3S7UDPkAck3j15wT/HYYCJQwYX5/1vxjm6N7Frpyt05uZ/b4YD5hiJp7NlhjEPgOMbd9kACLZ3Zh5ep6+8m6fFqgVQswPIA34JBVDzA8hGdJ1PBj0AD2YTyy3XeZrFDtoAiBuAzX8bQMIkg9kA2KFzjbsVPh95AfAmNJkzdUlZE3oroeFNKStP6sib0lspJV9Sn3k5nTHLwEjq+coqY6Wras6yCk9hK1uusMVTWqyWKS0eANSto1MR7lOMlm7rwXoQPpdq844abOX1ysqE/58jMJXXeTY4bA3PJ21wxG6myP4e2TWKLzlp0lRRRZoqb4+LpPL1P006rFO65/SvO9nk28026w42ujvrXn+rQbXTZo/Nt9vsoOFp8y1nO2j623zb5Q4aX3fQeryD5m9zl2Ud7ffJDzsAsYMjKDs4BGQr0gaPYQ1ft7mDcE0uu+GjiPbqvMHDoA13Nn0c96mfmz4Q3Zj0ho+kd6vDij4K8CM/y+DX3g19GGM1nyb58R+HWfzzPP8AkRbp0gMmGioAAAAASUVORK5CYII=",
+    "Y": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAQAAABIkb+zAAAEDUlEQVR42uVc64GjIBCetQNaoAWuBK4EWrCFbAlJCaaEpIRYgpZgSoglcD8SeYkekdEIgV+brGG+eTHMDP5IQBwEGDCgQIECAWJ800MPd7jDHVpoocdb8kfiEM6BAwMW+P8ttFBDjQEkFgAFASKY8DGQK1zhHkWBXD6FvEmMcZNiORVLJVDCAajn87uaPfRKRQgQIC/boBPPneC8lQRK2Y242MlKCkmDnqdSyMr7G+X71Lz7AB8t3MmjZIvEz+TR82t8PQBEXjC1d9KSLpKsAUDIh7MMiyZey8JmzSOcMaFLVA7n8YjXIGxJVHgAqGwsLRXoxGspmzbRhDiFELN9WHwhq5H/tLPKUiUeC0C893Mo02aZiAFQWgIlm5D/lIOptOVSAKXlc2DjeQmDEKY8x83JBwnyGKJI03qox+Ej5IMEeTCo4O8AoIYZfY58G8LD71T9j3UfVh6/InWhAKoPmu68OVchAIThOGEns5k25rEHfiidI7sBMEPVtLj4bsi3veJlDgB/NxbccFZ+1vq9z2N35IMEpUbdFIAyNID60BS+0MLH/9suyQcJ6sjT+QBo/rPdAmBjGaTEf68Mxv6H7RoAc33RkJm7AX9lK/8syI4xEFaW7TyZzzOzcjXUC9ZqXpnYGv7qzByN9D9uvoj/N0RfrqzaF1GtQodI/8+CSHMTWCxyPzhoAE108OwSRz1nDAz+mwF2MwAgCAbsqsdx9oAYF2tpeZMnADF3YFgQ8vqV0U7jxoXqnbbYAuDlf2CRT9Dj1yk6Cetv4VQFTlFrDZTypxdqkCKgOR7fnCQ6TlTUSDAtgKAFW65FuQYcyyqDZm1+HcI+2U3kl4+o/DdX4oWqMN4Ryq0nR++J2oHx9N+mlhXKuDAAnK3K72DIwil5nxEBUFwALncPK/HfAGD5VNT8wWDIxNkfCOrprCuUeHH6F1wFKV9S8CtZzDqDmqKfA8hsVZ5gnwuKESZsGazBf4PaAvDHacE3i8caAKZOZFckT7c6gClO/66xVGFsO5gyuHoiSEz+Ew2gXwGATwa4/FfOfy0ArXO6qKFdC4DelHFH7QDCHSoAWg8AgTXHBgBgKwBt0gBaEwBJhnxiAugVBJ4MAK5cQ18YHiJFAFA4WZa0ANQ2ALq4hXjbwZQFvABoKxBJABDaAoZg7upNfyAdOdBHqcJzcAEQRBmQ1fhPTABu7hKvwYPLzph4jQuNXV9IvsiXTZk1g0K3Lp7tv9XgkWmzR/LtNhk0PCXfcpZB01/ybZcZNL5m0HqcQfO33UCzj/Z79mUXIDK4gpLBJaAMrmFlcBEug6uIGVwGHbiT9HXcp34mfSFaZ3uSvZKud4cdvRTgK1/LMK29Cb0YQxfbPvxqkq9/OYwLZPPX8/wDeyPG1+h8VUUAAAAASUVORK5CYII=",
+    "LB": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABGCAQAAACZZFmYAAAC7UlEQVR42u1b7XGrMBBcMzSgFpQSlBJICUoJpARcAi7huYRQApQQSkAlRCXo/bCRxaexCEKaYTWeiW08s6tbnXQHOSmsBgUFAwUFAQVAsA0EBGoUqM0PTysEMCRgYKBwixoXFOsEJOBInBM3UeET0kYAQwq+mUleM9Q75GsCODKwSXcKSAhIyNvMbAAKCm4wqPABQC0bqWrUED8qU4miCg5HYjDhapEArn4G1EuVOib+GERLaJ4LoKrsUW9Uthv1RxRasGfG6VuG70y9Ha0n8rlAlT3yiSfkoaCy1srTQfrt2IZ7RN400e8S6+SKeEYfirXk5sJzm/vEO/K35DIpIDfof3s4908EZB3rwNsxIcD0fuYx/QkBzKCfek1/VAAxEmfmOf1RAWUQ3p8UwI3Mg5AE3OoBguZepEi8LTzPp7oiq1DNnuLTiW8kBGoIy9qguf/Vy/1Lty3SOSXNXZmreZRWZ1sdgQgA0XNUzM7lNkjQILH/eQQg1TXueaf69tu+yo4AcD3/YicBBJntT2MwXSZfNidqWpSCG40Zbhv9WPuv7na8NsG1s8YuOvcBFMSumxFpAYUTq3TTaDX53QsCmI6Ae/xBBynSyiWCRPSXs7HSUisFuLcMMTYwaZvCY6cCUiNx0k6T2DqFuBXA9abZbw6fw7DQOC6LT8CeCqBrD3N7g6OcrBk8WwMFCmPhMoP2PxR2NnIr4NqrNwRyIw5X/y1EBhExV0KwayCgnfgQ4JuAwA9z6FTCOx7mmG4ymajxOfgsRw0CeX91n7Ko9xMwngLHqlw2cacfELYCImd2mceXf2uAvETfuiMYbxgBueiqCpc1DYXYmt77kzmW+rRfzVwj1tbi9hGoF0vdtGF87MSHgEPAIcAXAeSIwC6VxLEG9hcgg1wD+rZMpEu5MAWIhwAelICWrYhR3d9w+/6k89l/3GeoTooYd2tDg8RbBLnbExLrcYYcPqsYDjIFpf8BgiJFAhqEmSQEKlxv6ec/wvMHDn+tye8AAAAASUVORK5CYII=",
+    "RB": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABGCAQAAACZZFmYAAADYElEQVR42u2a25XiMAyGfzg04BZMCdkSvCVkSgglZEoIJUAJpARSAikBl4BL0D6QGHuDwc4Vn4PmzMNclNFn/bJlTVYEyxKkSMDBMY0pABIKEhI1JOTQB64MgBQ5EsxrEjVqVKiHAjCcILCcSVQoUfUFYLhMJpowgZU4hmXjDnA2Vr9GOYY2HcbAwMDBwJ2VVmOP0vuJBEqptSsJwowfnATldKGuXSnzewYIdNVObNbwTZCMzh2IC6U+AIl2EAuF/8DI9WK2dib+DqDQvPiIj7Qjqew1QJu6/EMAQCDxH8TZLW7Q7UME1M2EKaebKz7oX0k+DADEtLxfSOkBwD8O4C4mMw95fAAgRicDoYgPAARLSnmMAKDcVQuxAIAyAyGJEcDMwu1xLsQEYNbCOU4AGDtS0+itqL1Tbr3vAAwZmONCcr/pdi13eijUAVcYhmvzJIUtFHplIKPX1u0gkzceXo2zPtqsM2EKgG5nlXh45MEyuhEjrCe6Op4cknFb4T1U+DWkPBkAQxHsU3hPMEo9CMJmhHFIa9xawxQ7h8fewBSGTwLuuZHskTYeydAayF9onT/9/sG5MVJAKbcXnnxcCdXWaIo5xGVb+dbjmbVeYuwaUMHhqF4A7cmRTFXE08/wGuTlAZgjG555Wy+2do/dytyhgm0zY6hN2SFzbKOyz3R6M7IcxFsAjoPDe9fnTw4FEEaY3OpSwybcFXb9JuLDAVwdzDE4d8c+AUxVxDIwnAQHnJbIgCv8v84tsbbQTNmlyHpkYYL7QGf49LIXSqyrkP8ovrGhGaiaNSuMfxdJ74PrnhGpffn8Eqp0W3Uy+vowIaghAYxVxKWx7sw4qkKbiQV3ob01g4guA8DROtLSXhlQSwLYOSgCmjk+BGDMc+BohM0hHK1ZCoBBNZ/cejujXhZA4WiUb4E/zrkeRmk/Jmgl9lZzIIIzKJcGkNYVPWwvKvu10+teUvHLgfA+WWv84KffmvWZTsMQR/XkwsKf/FS8zFu4dDiuQwCWNw0Q61hl8gvNF+AL8AWYHYB9MzCnsW8NfA6AirIG2mjVWndAcQLIB0AaFUAbrdygar5IcUA5bMQx2+qnGqBa0eP9j/hMYbuG0u8exGe/UN1X6uKx/P7CU3vDySDAoxCTgkTVzjD+AXNQwFEoEBH8AAAAAElFTkSuQmCC",
+    "LT": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABRCAQAAACHt2u7AAACmklEQVR42u2b7ZWqMBBAr55tIC2wJfBK4JXAlsCW4JZgC1qClAAlSAmmBClh9ocQQHEVdhFyzoQ/YIJn7nyEZBhWQtUiEkIClt8sBXvy6koQxMhBfGsHMYKwEoAjIf61gn+wBrZeig8hW1iJ4YQBoOSLgnLhYhtCtk7idyRxXhUInhyBkzlZE1VkKdYb57Gk9dy5dhNn7pX/19IGDYD1CsA2AKY6Lb0CqKU1azxvvgKUtwClWkABFEABFEABFODl7W3kfXFrG5o/WIonA3Idlv1ASUbtx0wnP3AeMPZxC4btyca5kJlo7IjxGsQKcHelP+0sNGT3+ulmIUNJQNzpT7EYJ7Ydujd/e4FOrydG6Vx9+OZC5pezlAaxAiiAAiiAAiiAAiiAAiiAAiiAAigA8DdZCUPUmwwxlJMVMJi/BIDsbs//iYpIXIHE1C40VRFhndy3vsZAXeWUzw1QjrTrYgDG5eU2tQORjwtiS/Gkdxc9Os9br6fGFBkakuosZeQrpnmPXVtm/4I4dPrfY320wNFJbAT/LLBz8fNVRY9XFmiKdI/1bz4BxH1vk/1xoYiDO/9oLRI9sUBb+5t2jx8Am5b4u26fDwC7++IvHyBszfsi29sRDUC4cNe58v0G4Fx1RwsTPuro/ixx/7jm0bxZlONkHd0f7zs4sr1+ts2u+eyqBOpH1SKRGzi3ExlJOm4jIpI9ik0EOVWDT5f13Syix3Jw0ShOnvjxvd0l0unFVjASyUayG9FFTpI89x+XL/kyt0mGgpSCcpLvCQxgCDAE1dG/Dd0/X7t4ATAcF/EZaElKOiwVtpJaN4eWFeYQPSclH273Vat8KiF5+VeVloKCvCd7MQLgsuqOCAl/W0f1YyLLUmKxFMMr5G7bN1/xVJjU5QzwAAAAAElFTkSuQmCC",
+    "RT": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABRCAQAAACHt2u7AAADHUlEQVR42u2b7ZGjMAyG3zDXgK8EpwRSgrcEpwS2BLYEtoSkhKSEUAKUEJcQl6D7ARhwPg4SvjSDmZ1JdoHVg2RZksWGUA6FCCEklj8MchyRlt8IBBJ0Im7jRIJA2BAAZAjBb+TYAQGAhKX4QIgE2JDAFQIAYPGDHHbhYguESJzEW1DkrEoSmBzSyRwFUCXZGYaN8RicK98ZOMeZsrL/SlpZAxhWAKYGEOVHywqgklYEYD64Ath7ALtqYAVYAVaAFWAFWAEmH396X6FcBvF4ibfIkd/9XiLq8T+OPWLj3vnYtUPF4EqRd1XSq+Jw6Z6TjWNCEgdcXKBeZLLs5oDChfskDpFw90LReKbzvhfyk+scArb8kZ6HElBl/eC3kW8IWOhWFdbgDNE449xDgg+9kH9VSLfW35Mnd4k7nTWBF/JNJMfR80fv3GXWOZB/kuGusdAKsAKsAAPEQAP5l3kAtBf352MDfBpKnFqph7xbuNKlA8iXa206/q7DuJP4m7cX2k+x6zMWQIpdr6B4tjlgy1ygPRMMvrisA3ts8Rdb7LyprbkAWOfv2w4z5rcS/3oJveIGkHqrbsIN4F4HITcAv9simRZADK4DNYUOgnrTfoC7Hb3wOZ4CwDibHX4e6PGbCAPnv4dxe74OkikBhnha1itsja6DoBGzxyMY0TMdiBffenuhKmrsVktOYd1hHgTMFj+NM2yHu9iP8rZWC92BX9tfAMA4u40YdpCWrcfVyDhqoLDbajU4cNQACJTVzaScNPCoG5ZIczOhIo/dN8pVip8J+TtXmpsJFcehgRBzBGgjHDgCtBszMgr5Afi7uEs0pfA1AEi3NqyvpBYGoErJbq+UlHk9PEsypspGsm6n1RBL0UT1cJP/29rFg8goKt7gWoABEakup+u7NrMbnUjPhiGcPFdC14uiB71yN7pQTGpiENWQJKre5Os2oqcJjykPCwOLcTZXBQRC6IYEKb7QC6CoXWjo8fuwOgyDHWx/gOJZKGioWTFS7As9vwPQ3AMIZ3iFN8exrj59AlBvKEmEkJAQkBivR7ToCU7bRZh/J9gNczyV9voAAAAASUVORK5CYII=",
+    "Start": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAQAAABIkb+zAAAD/klEQVR42uVc63njIBCc6HMDpARSAi2QErgSlBJ8JSQl2CU4JUglWCWIEkwJ3A87YiXrgZ4B3epPYlv2jHaWx7LwYrGgMQgIcHBwMDDyjoGBhoZGgQJmuZ98scsAl5AQ4DXQXWagUSBHvgSRuQQ4JBTkxLtzfCOHnoXATr+kzewSllk5HcXUG1N79QJ3szd78/jc1abTkEyRUIojeIe6C2gU0DAwNYUzMDBwCHCIjkjR+MJ5bQnJjid/tUcrvL9F2GPn98j1JMTspQM6n+R+3kHjYtkaBFSLli9zwq/y6aUlctTSBE4t4MVs8E5SzyROyxHgT47OFgTvSGRP4uRLEJAN6ZT+7h19KVs2pCTnElBPjmWrwb83FE2xqjkE0qmhNdMPdZ+nUwmkDenwTeDfo670peArnmxl6TxLKfMTUnfo1ptM/MJVb1rlGAK8psLfgd+kcGuXcPuN1yDgNylcfQmchm7a9Lr29879wVtuHLrt4Vz2BfPzx6n6+a/Dv0ckjQTWT+Di3wdueKnumOxuPE/BwG/GpeyeUpbVVNHgFWHZrZqIary5l5PaXNfNdD8Qmn2QVE7aPie+kYEDArwyEsotMUCHbiJIAqJteOfeLgPpe/365bIZxBJZpaq3zmQfw6dX9nOOFfjqSWSW1d/vyGkMZF7P/2K3sNQLQUYlxIaHrQ2ZrWmn3hm6M2ZhH81oStJ7OUI2mstOXT+gqhfPCN0cQvVDgEFUL34HT8AhFGB3ApK0ADoAiP3rNhpF9bdsEhh6/n83gX/29oEEDgARUD5469vq/YAeXDnLiYjwYhluwY5Ah0emrwl5/gViMYdUUAI6GgKaEuBRe4BTAjF6gB8IAZ91c7ZBKzSmp+AHAmiYgMJpAwLvgyQcUpaMIrD+bKA54/UgMEZA2xgbI6LEewwSkpn2tEqUlox0XXAiS0bB36anKMZQOMBU/7DBKPiDz446lSUnjecRHjB1AsPB8xGYhExCZBFjDGhKgEdDgLcTENEQEJRAEbUHiuinlAcYFA+XMIjBNvi4up+KwWbUFQ0WMAegIgDIAQIXksNbc6TTn96heSwktTSF8g6eNW2oDljRBEvSyLPwCAJYNAkYIhwVPAFFBGR+BnNOc2nwBBzCbzcaPRMHyaDhSyLysyNgSBz0+eBrkzbo7PX8H7sPxi3yAXyDfsD0/HrnIl+0y6w7WuiOvtSg7gMVHHzVvpK8q3IbWtLCcAoKPs3J1ufl+yo520HRX/Rll80CuyygxtOz8HUHpcc7KP6Ovvx+BxsgdrAFZQebgHawDWsHG+F2sBVxB5tBd7EddwcbogPdkr7+oQD3VdBgDgUI7liG6A/GiP5okv/+cJgmkc2P5/kH2NY/RXNFCfQAAAAASUVORK5CYII=",
+    "Back": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAQAAABIkb+zAAAERklEQVR42uVc4ZmjIBB965cG2BK4EtgSaMErwSshV8JuCdkSTAlagpYgJUgJ3I/sKqhEFjBBb/i3G5N5zhsYZgZeFCIKAQMDBQUFAdH+IyEhICDQooWM95MvKo7iHBwM1FDaJhICLWrUMYCEAqDgyME9n65xRQ0RpIHyH1xVKoZUivtr4ftgoRon5XrVq97hc40q/DTxoVCBM6iF3S0EWghISIPhBAQEFAwUzOIpAh/43JpC3PLmG3VWzPlbmDpbv4dvRyGiSovq1Mv81AKjVGQLAPkCl8sQ9xtsWi54Th4bwGVBeRas/EipOYhLPAB0ZugqovIjiGpGThoDAJ9Qp3M3749HrroJlXgogHxmWLKZ+reJYkrWPARA4etagXYwbV74Aigm1KEPUf/mdZ0rBFfyVBtTZ06lyo1Idtc1p0w8YZhTK/8JAGqw8DnqTyH0yxRefrBJQv0phMYVwGXtoYeO5v7qfN95uwe77rI7d/ecef5xnf306erfPFL3BHIfQOm+Bj5w5HaftE+el2TUn/olt28pu2GrKPGKtKQfNqICv8Y/Z8Zed9zp/kFq8kdL5RTLe+JeCxyQ4Kg0V16gUIHLgOoN7cI74E55N7eElk9OjqHR7PE5tUB3d+2dxodh0nvupUtthZrMQnxl9q9UXOmCVwRuAqhWYp9exRYSaINKB0BWw9YuEQB8+g2nLwce03v1iitdg9w3D3Z/MUz2BT6+nXiM+M4W5KMFwqbCPtACUGczUp4SiK4CIE8GQE0SnQCtPNEGFhvW5U3LZPuJQAs2rEzXzABw3TwgEMPwl6u2tCIDBjxYdeA0pNbWZrwogt4hAh3j1NeYNcbgyPT1pL3/NqjYF49k69IOtGc6AOGtfBURQI3fqzYeNWWZ9tO+Figjqg9wvDtYYHh5OgA/CxDNhrEguNPMACCxFxk1pSdtkxIOIGQaID8g4qgpiQlAaOusD4DeB0CWDIGIH4myRVz78QEDwC4l8zZiInTLdqi+oW2me/QOLSAPAEDsGoA46XGFY6QiAIinTrpa/KZbwC0oK9GgCU6PhAnTAbQbbEoeZ4FWB8B2A4DpAOQA4V5k/5GU+mSIfuUJMPIstoD4E99pQQIJsnn+yG3D0wJmDbDxquOGpcznGbfOufSdK2STPAvdgQMbeawM0LwAT54eXSTXCCS/g7kxWVckD2DU8Ka1Y4EjFR+YFTiyrx1O/XQbyB++/69K52mY5/nAMeqdISJBzunymXy2MjmWWV0otH0F806Z1exRZEkCYEt9jOGtBo8DsNhqYOsTzb16GOLIebVnqIjbbkPwHq2PQuKKv4v/sbTb7L7h6WAtZwdo+tt92+WUb1VCfVqOja8HaD0+QPP37tvvD3AA4gBHUA5wCOgAx7AOcBDuAEcRD3AY9BDHcQ9wIDrRI+nbXwogQZDQpQDJXcuw+4sxdn81yX9/OcwUyMOv5/kH5mVOx1O3Qg8AAAAASUVORK5CYII=",
+    "L3": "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",
+    "R3": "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",
+    "DPad": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAQAAABIkb+zAAABmElEQVR42u3cwY3CMBCF4QeiAbcQSqCFtJAWsiWEFrYE0gItuAVKSFpwCd5DMBz2xIyFFekfDpzG4w85DhpHUZbrM+Yle2LJo28GvulPuUZMnjkcsszRaVGdOGu1ph4dZXvVCsdIJ0fZ8PyO+jGOcHtOPbQBlEjmBZD8xY8VAKFBZlVA0wAAAAAAAAAAAAAAAAAAAAAAfB6p2iwcI219oU69ocXRu8uXzMFQPSlqlWq0aKdmzeEpS3l0d5c7M6Bz1x7l7O/nPLga9IOz+nLIpb8eDavwobu9Mf6MToMu9ivwDTi7p/LNeJ1NvLfRsKvtP/y/D6RdARJ3YgAAAAAAAAAAAAAAAAAAAAAAgEoAGltfjdds3w++3gyDtGzulth7e333BxxHzbo6F8HQIHOLq+aTpF/djYd82yHDxTyBkhlNxytRa7mIV82mncD78HzJvJvqu29kof6uzl8JAAAAAAAAAAAAAAAAAAAAAMAHkRpkvqLGWw2COnNmU0D5/Xr3Gz5SmyUUqy3k2AawutvCW1xdZwx7fz3PH83S3WEjQUUTAAAAAElFTkSuQmCC",
+    "DUp": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAQAAABIkb+zAAABiElEQVR42u3cwY2DMBCF4QeiAVpgS0gLtEALbAmhhGwJoQVaoIUtAUoIJcweCOSwp3isWJb+yS2S7fkImMhjWSbXp7eHeeJhvS8DX/o3ixE3Tw6FKTgaLYoTX1pDm5aOYTvFCkdPpTIPAAAAAAAAAAAAAAAAAAAAAAAAAB8HbNGycPRUSZIatarfbttGA3QBo2+atUoy2dVyjaupsF73jB+B78IWNRkD1sKO9fU5s9SfT+AL4FijTxBnbeI1jdZZXf/6/3tgywqw8SYGAAAAAAAAAAAAAAAAAAAAAACIBGBh66NxZludX90DOvnV5F5RbdTp4vj9bXEWGTrX/vfOOfoi6911kiY4/cY9dl9q1OC8CboELfcYNFaSfjQFFvn2IsMlOIGj5RxQXnkW+faHeNUYNBO0zgn4aDkFje9+kdXxZ3X+SgAAAAAAAAAAAAAAAAAAAAAA3ogtQcszqgiAOnjzcp0WcFy/1n3Cx5bmFoq323pOA1jdy8J7DK4ag/t4Hl99YfEez/MHYk+014L5HfMAAAAASUVORK5CYII=",
+    "DDown": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAQAAABIkb+zAAABeUlEQVR42u3czXGDMBCG4YVJA7Qgl5AWaIEWSAnUQAmuIS3QQkqAEqwSNofwc8gl3t2xRpP388EnWD0zIHtWCFFxfUZd1ZNVR98IfMOfNCKTZwyNijlJVonJTTbroa2jbC9RcZzpzVG2278X+TCe4b4PvSsDOJLNF0D2F28DAF2BI0MBRQMAAAAAAAAAAAAAAAAAAAAAeD45bBSOM/30hZL0hhZH7y5/HDkYqmdZZBOJaNFOxZrDk4ro6O4uJzMguWuP4uzvqw6uBv3grL42evTXF8NV+CWf9sb4niSDvNvvwAtwcw/llTnXJq5ptKtq+u9+/w7kqgCZX2IAAAAAAAAAAAAAAAAAAAAAAIAgAI2tl+Yc7fXg673OS6jRVVLFt8DWylz1PTzH7QIokenYP2Bd5It6AH8xLa+ci3z27SdRcWxDaSPm4rhZnb8SAAAAAAAAAAAAAAAAAAAAAAAAAP6Wf/1qki2osz27ntp2v57n4eqKPryv5/kGM/3S2YInLwMAAAAASUVORK5CYII=",
+    "DLeft": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAQAAABIkb+zAAABj0lEQVR42u3cwXGDMBAF0G+GBmhBLsEtkBJICaQEKMEuIZRglxC1glpQCcrBhnv2a7Jx/JcDJ0n7NBKaWWaEAuoZy1qYWMvIZcClP5UaMTE5HArMEbCiThyRrE0bYtgetYLoqSWG7R7viA9jD5+P1DsfwBbZvAAyP3hTAdA5tKwKcA0BBBBAAAEEEEAAAQQQQAABBBDg55GrZUH0dK8LBfSGEkdfLfHBMHpGRAJQUM5kcfbLrTg8FaCMdHXZDgj02GODs+MOTHgne5jaGuU9Im44YsDJvAPDoRQ6iYi3X4fv/yae9Rzonv0gyzqJBRBAAAEEEEAAAQQQQAABBBBAAAFeEvB/CluteyrBWNzdAdm1Pj3gSrVPDWbX2b+SPVwaLLg4zj8XM5b2/jL+5GN/850e74ho2MYRadvECYvpS8ACtkm7mcanP6P1Nj/Rk05iAQQQQAABBBBAAAEEEEAAAQR4YUB2aLlHjeJuh2Bu6QrY5q+nb/jIPksoVlvI0QeQKlW2Z/vNKiBvt/kD1/N8Az9Z+IYCOjB3AAAAAElFTkSuQmCC",
+    "DRight": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAQAAABIkb+zAAABmElEQVR42u3cwXHCMBAF0B+PG1ALTglpwS2QEqAEUwKUACXEJaAWUoJVQlSCcsDAmf07s2HylwNcJO3zyNiz0ggN1GfblsbE0rZcBlz6U/OIicnhrcEcAxb4xDuKtWlHDDvCK4ieemLYtH5n7Iw9nNbUUwzgFtU8ASo/eOcASAEtXQGhIYAAAggggAACCCCAAAIIIIAAAjwf1S0LoqdrXWjAaChxjG6QjWH0iowCeJRo7cXZCznyoaHHFgfy+s1hN8CE0mEiO/m0V5Yd4tBjWH9mwyz8xhyaPpAexd1dcCr032gCXhtQXx2gVwkBBBBAAAEEEEAAAQQQQAABBBBAABNAha2YeNRGT0+3/QvFXYDcPt/ahth7fqF3vv90OJJX4OteoI+IfYcz9mQnm7D0jzj3AI6YjYt812W+DzqRbFpeySi3m7jgbBi28pvn15hN49MPMr8nB9GTXiUEEEAAAQQQQAABBBBAAAEEEOAfA2pAy3t4nGqQzMXFFAu4Xb+RPuGjxkyh7DaRcwyg0GXha+ypNYZXP57nFwH2+6+8N7lUAAAAAElFTkSuQmCC",
+    "LSUp": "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",
+    "LSDown": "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",
+    "LSLeft": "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",
+    "LSRight": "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",
+}
+_pad_icon_cache = {}
+_PAD_HINT_KEYS = {"A": "A", "B": "B", "X": "X", "Y": "Y", "LB": "LB", "RB": "RB", "LT": "LT", "RT": "RT", "Start": "Start",
+                  "Up": "DUp", "Down": "DDown", "Left": "DLeft", "Right": "DRight", "Arrows": "DPad", "D-pad": "DPad"}
+_PAD_REMAP_ICON = {"A": "A", "B": "B", "X": "X", "Y": "Y", "LB": "LB", "RB": "RB", "L3": "L3", "R3": "R3", "Start": "Start",
+                   "Back": "Back", "DUp": "DUp", "DDown": "DDown", "DLeft": "DLeft", "DRight": "DRight", "LT": "LT", "RT": "RT",
+                   "LSUp": "LSUp", "LSDown": "LSDown", "LSLeft": "LSLeft", "LSRight": "LSRight"}
+
+
+def _pad_icon(key):
+    """QPixmap of one outlined Xbox icon, or None."""
+    if key not in _pad_icon_cache:
+        pm = None
+        try:
+            if key in _PAD_ICONS_B64:
+                pm = QPixmap()
+                if not pm.loadFromData(base64.b64decode(_PAD_ICONS_B64[key]), "PNG") or pm.isNull():
+                    pm = None
+        except Exception:
+            pm = None
+        _pad_icon_cache[key] = pm
+    return _pad_icon_cache[key]
+
+
+def _pad_hint_parts(hint):
+    """'Up / Down  Browse      A  Launch' -> [([('icon','DUp'), ('text',' / '), ('icon','DDown')], 'Browse'), ...]"""
+    segs = []
+    for seg in hint.split("      "):
+        seg = seg.strip()
+        if not seg:
+            continue
+        keys, _sep, label = seg.partition("  ")
+        toks = []
+        for t in re.split(r"(\s/\s|\sor\s)", keys):
+            if not t:
+                continue
+            ik = _PAD_HINT_KEYS.get(t)
+            if ik and _pad_icon(ik) is not None:
+                toks.append(("icon", ik))
+            else:
+                toks.append(("text", t))
+        segs.append((toks, label.strip()))
+    return segs
+
+
+def _pad_has_icons(hint):
+    try:
+        return any(k == "icon" for toks, _l in _pad_hint_parts(hint) for k, _v in toks)
+    except Exception:
+        return False
+
+
+def _pad_draw_hint(p, rect, hint):
+    """Paints a hint line with controller icons in the painter's current font / pen. Shrinks to fit rect's width and
+    falls back to plain text if there is nothing to swap."""
+    try:
+        segs = _pad_hint_parts(hint)
+        if not any(k == "icon" for toks, _l in segs for k, _v in toks):
+            raise ValueError("no icons")
+        fm = p.fontMetrics()
+        ih = fm.height() * 1.3
+        sp = fm.horizontalAdvance(" ") * 1.4
+        big = fm.horizontalAdvance(" ") * 6
+
+        def iw(key):
+            pm = _pad_icon(key)
+            return ih * pm.width() / pm.height()
+        total = 0.0
+        for i, (toks, label) in enumerate(segs):
+            for kind, v in toks:
+                total += iw(v) if kind == "icon" else fm.horizontalAdvance(v)
+            if label:
+                total += sp + fm.horizontalAdvance(label)
+            if i < len(segs) - 1:
+                total += big
+        scale = min(1.0, rect.width() / total) if total > 0 else 1.0
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.translate(rect.left(), rect.center().y())
+        p.scale(scale, scale)
+        base = (fm.ascent() - fm.descent()) / 2.0
+        x = 0.0
+        op = p.opacity()
+        for i, (toks, label) in enumerate(segs):
+            for kind, v in toks:
+                if kind == "icon":
+                    pm = _pad_icon(v)
+                    w_ = iw(v)
+                    p.setOpacity(op * 0.9)
+                    p.drawPixmap(QRectF(x, -ih / 2.0, w_, ih), pm, QRectF(pm.rect()))
+                    p.setOpacity(op)
+                    x += w_
+                else:
+                    p.drawText(QPointF(x, base), v)
+                    x += fm.horizontalAdvance(v)
+            if label:
+                x += sp
+                p.drawText(QPointF(x, base), label)
+                x += fm.horizontalAdvance(label)
+            x += big
+        p.restore()
+    except Exception:
+        al_l = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        p.drawText(rect, al_l, hint)
+
+
+class _PadHintLabel(QLabel):
+    """QLabel for a hint line like 'A  Select      B  Back': shows the controller icons instead of the button letters."""
+    def paintEvent(self, ev):
+        txt = self.text()
+        if not _pad_has_icons(txt):
+            return super().paintEvent(ev)
+        p = QPainter(self)
+        p.setFont(self.font())
+        p.setPen(self.palette().color(self.foregroundRole()))
+        _pad_draw_hint(p, QRectF(self.rect()), txt)
+        p.end()
+
+
 # ── NCZ Big Picture mode ──
 # Full-screen Library + Store for a couch / controller. Everything is painted by ONE widget (no widget per game), it only
 # animates while something is moving, and it SLEEPS while a game runs (window hidden, controller closed, timers
@@ -50622,7 +51155,7 @@ class _BigPicture(QWidget):
             hint = self._x_hint()
         p.setFont(self._font(h * 0.0185))
         p.setPen(QColor(150, 150, 175))
-        p.drawText(QRectF(m, h * 0.93, w * 0.78, h * 0.04), al_l, hint)
+        _pad_draw_hint(p, QRectF(m, h * 0.93, w * 0.78, h * 0.04), hint)
         if self._detail is None and self._tab < 2 and self._kb is None:
             n, sel = (len(self._items), self._sel) if self._tab == 0 else (len(self._sitems), self._ssel)
             if n:
@@ -54114,7 +54647,7 @@ def _bpe_emb_open(self, widget, title, kind, frac=None, on_close=None):
     scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
     lay.addWidget(scroll, 1)
-    hint = QLabel("D-pad / arrows  Move      A / Enter  Select      B / Esc  Back")
+    hint = _PadHintLabel("D-pad / arrows  Move      A / Enter  Select      B / Esc  Back")
     hint.setStyleSheet("color: rgb(150,150,175); background: transparent;")
     lay.addWidget(hint)
     ent["scroll"] = scroll
@@ -69474,10 +70007,22 @@ def _gta_detect_nvidia():
 
 def _gta_download(self, cover_path=""):
     """GTA VI needs an NVIDIA graphics card: the PC is checked first and the download only starts when one is found."""
-    if _gta_nv["ok"]:
-        return self._gta_download_start(cover_path)
     if getattr(self, "_gta_nv_checking", False):
         return
+    box = QMessageBox(self)                                  # warning before anything is downloaded / installed
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setWindowTitle("Warning")
+    box.setText("This is an unofficial PC port made by VIctory NVIDIA, and this is an xbox build off the internet. "
+                "Use this at your own risk.")
+    go = box.addButton("Install anyway", QMessageBox.ButtonRole.AcceptRole)
+    cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(cancel)
+    box.setEscapeButton(cancel)
+    box.exec()
+    if box.clickedButton() is not go:
+        return
+    if _gta_nv["ok"]:
+        return self._gta_download_start(cover_path)
     self._gta_nv_checking = True
     worker = TaskWorker(_gta_detect_nvidia)
     _GTA_WORKERS.add(worker)
@@ -72635,6 +73180,16 @@ class _IgEmbed(QObject):
         was_resized = dlg.testAttribute(Qt.WidgetAttribute.WA_Resized)
         want = (dlg.size() if was_resized else dlg.sizeHint()).expandedTo(dlg.minimumSizeHint()).expandedTo(dlg.minimumSize())
         want = want.boundedTo(dlg.maximumSize())
+        self.base = dlg.size() if was_resized else None          # size the dialog asked for itself, if it did
+        if isinstance(dlg, _IgMB):
+            # QMessageBox only wraps its text once shown; unwrapped, one long line makes the sheet very wide
+            for lb in dlg.findChildren(_IgLbl):
+                if lb.objectName() in ("qt_msgbox_label", "qt_msgbox_informativelabel") and lb.text():
+                    lb.ensurePolished()
+                    longest = max(lb.fontMetrics().horizontalAdvance(t) for t in lb.text().split("\n"))
+                    if longest > 420:
+                        lb.setWordWrap(True)
+                        lb.setFixedWidth(420)
         self.ov = _IgScrim(host)
         self.card = _IgCard(self.ov, dlg, lambda: _ig_close_dialog(dlg))
         dlg._ig_emb = self
@@ -72643,16 +73198,13 @@ class _IgEmbed(QObject):
         dlg.setAutoFillBackground(False)
         dlg._ig_keepfill = True
         dlg.setStyleSheet(self.orig_qss + "\nQDialog, QMessageBox { background: transparent; }")
-        pad_w, pad_h = 20, 46 + 12
-        cw = min(max(want.width() + pad_w, 340), host.width() - 40)
-        ch = min(max(want.height() + pad_h, 160), host.height() - 40)
-        self.card.resize(cw, ch)
-        self.center()
+        self.fit(want)
         self.ov.show()
         self.ov.raise_()
         self.card.show()
         QWidget.show(dlg)
         dlg.setFocus()
+        self.refit()                          # showing it can change its size (QMessageBox does)
         host.installEventFilter(self)
         dlg.installEventFilter(self)
         a = _IgPA(self.ov, b"alpha", self.ov)
@@ -72663,6 +73215,31 @@ class _IgEmbed(QObject):
         self._a = a
         _ig_enter(self.card, 300)
 
+    def fit(self, want):
+        """Size the sheet around `want` (the dialog's size), keep it inside the launcher and centred."""
+        pad_w, pad_h = 20, 46 + 12
+        cw = min(max(want.width() + pad_w, 340), self.host.width() - 40)
+        lay = self.dlg.layout()
+        h = want.height()
+        if lay is not None and lay.hasHeightForWidth():      # wrapped text needs more height at this width
+            h = max(h, lay.totalHeightForWidth(cw - pad_w))
+        ch = min(max(h + pad_h, 160), self.host.height() - 40)
+        if (cw, ch) != (self.card.width(), self.card.height()):
+            self.card.resize(cw, ch)
+        self.center()
+
+    def refit(self):
+        """The dialog's content changed after it opened: follow it."""
+        if self.done:
+            return
+        try:
+            dlg = self.dlg
+            want = self.base if self.base is not None else dlg.sizeHint()
+            want = want.expandedTo(dlg.minimumSizeHint()).expandedTo(dlg.minimumSize()).boundedTo(dlg.maximumSize())
+            self.fit(want)
+        except RuntimeError:    # expected: the widget or object may already be deleted
+            pass
+
     def center(self):
         if not self.card.moved:
             h = self.host
@@ -72672,8 +73249,10 @@ class _IgEmbed(QObject):
         t = e.type()
         if o is self.host and t == QEvent.Type.Resize:
             self.ov.setGeometry(self.host.rect())
-            self.center()
+            self.refit()
             self.ov.raise_()
+        elif o is self.dlg and t == QEvent.Type.LayoutRequest:
+            QTimer.singleShot(0, self.refit)
         elif o is self.dlg and t == QEvent.Type.Hide and self.dlg.isHidden() and not self.done:
             QTimer.singleShot(0, self.close_now)
         return False
