@@ -9892,12 +9892,25 @@ class AdaptiveApp(QMainWindow):
 
     def _init_drive(self):
         self.drive_page = DrivePage()
+        self._cloud_was_off = False
+        self._cloud_timer = QTimer(self)
+        self._cloud_timer.timeout.connect(self._watch_cloud_switch)
+        self._cloud_timer.start(5000)
         self.pages.addWidget(self.drive_page)
         idx = self.pages.indexOf(self.drive_page)
         btn = self.make_nav_button("Drive", checkable=True)
         self.nav_group.addButton(btn, idx)
         self.nav_group.button(0).parent().layout().insertWidget(6, btn)
         self.account_page.account_changed.connect(self.drive_page.on_account_changed)
+
+    def _watch_cloud_switch(self):
+        off = _cloud_off()
+        if off == self._cloud_was_off or (off and not self.isVisible()):
+            return
+        self._cloud_was_off = off
+        self.drive_page.refresh()
+        if off:
+            QMessageBox.information(self, "NCZ Drive", DRIVE_CLOSED_MSG)
 
     def _init_tray(self):
         self._really_quit = False
@@ -18405,12 +18418,50 @@ def _drive_fail(e):
 
 DRIVE_OFFLINE_MSG = "NCZ Drive is shut down for now. It comes back at 2:00 AM (Alexandria time)."
 
+# ── NCZ Cloud on/off switch: Firebase value config/ncz_cloud_off (true = NCZ Cloud and NCZ Drive are off for everyone) ──
+DRIVE_CLOSED_MSG = "NCZ Drive is shut down."
+_cloud_switch = {"off": None, "at": 0.0, "busy": False}
+
+def _cloud_switch_file():
+    return os.path.join(os.path.dirname(get_launcher_settings_path()), "ncz_cloud_off")
+
+def _cloud_switch_set(off):
+    _cloud_switch.update(off=bool(off), at=time.time())
+    try:
+        if off:
+            open(_cloud_switch_file(), "w").close()
+        elif os.path.exists(_cloud_switch_file()):
+            os.remove(_cloud_switch_file())
+    except OSError:
+        _log_exc("_cloud_switch_set")
+
+def _cloud_switch_fetch():
+    try:
+        url = f"{FIREBASE_DB_URL.strip().rstrip('/')}/config/ncz_cloud_off.json"
+        _cloud_switch_set(_http_json(url, timeout=8) is True)
+    except Exception:
+        _log_exc("_cloud_switch_fetch")          # offline: keep the last known state
+    finally:
+        _cloud_switch["busy"] = False
+
+def _cloud_off():
+    """Last known state of the switch; never blocks (it is re-read in the background every 30 s)."""
+    if _cloud_switch["off"] is None:
+        _cloud_switch["off"] = os.path.exists(_cloud_switch_file())
+    if not _cloud_switch["busy"] and time.time() - _cloud_switch["at"] > 30:
+        _cloud_switch.update(busy=True, at=time.time())
+        threading.Thread(target=_cloud_switch_fetch, daemon=True).start()
+    return _cloud_switch["off"]
+
 def _drive_shut_down():
-    return _ncz_on_github()          # same switch: Drive is off until 02:00 Alexandria time
+    return _cloud_off() or _ncz_on_github()      # the switch, or the temporary time window
+
+def _drive_off_msg():
+    return DRIVE_CLOSED_MSG if _cloud_off() else DRIVE_OFFLINE_MSG
 
 def _drive_open(method, action, params=None, payload=None, body=None, timeout=60):
     if _drive_shut_down():
-        raise CloudError(DRIVE_OFFLINE_MSG, "DRIVE_OFFLINE")
+        raise CloudError(_drive_off_msg(), "DRIVE_OFFLINE")
     token, _uid = get_id_token()
     url = f"{NCZ_CLOUD_URL.rstrip('/')}/api/drive/{action}"
     if params:
@@ -18831,7 +18882,7 @@ class DrivePage(QWidget):
             self.tree.addTopLevelItem(it)
 
         if _drive_shut_down():
-            msg = DRIVE_OFFLINE_MSG
+            msg = _drive_off_msg()
         elif not self._logged_in():
             msg = "Log in from the Account tab to use your Drive."
         elif not self.files:
@@ -19038,7 +19089,7 @@ class DrivePage(QWidget):
 
     def pick_upload(self):
         if _drive_shut_down():
-            QMessageBox.information(self, "Drive", DRIVE_OFFLINE_MSG)
+            QMessageBox.information(self, "Drive", _drive_off_msg())
             return
         paths, _f = QFileDialog.getOpenFileNames(self, "Upload to your Drive", os.path.expanduser("~"))
         if paths:
@@ -19046,7 +19097,7 @@ class DrivePage(QWidget):
 
     def upload_paths(self, paths):
         if _drive_shut_down():
-            QMessageBox.information(self, "Drive", DRIVE_OFFLINE_MSG)
+            QMessageBox.information(self, "Drive", _drive_off_msg())
             return
         if not self._logged_in():
             QMessageBox.information(self, "Drive", "Log in from the Account tab first.")
@@ -55864,6 +55915,10 @@ class AdminPanel(QDialog):
         refresh = QPushButton("Refresh accounts")
         refresh.clicked.connect(self.reload)
         left.addWidget(refresh)
+        self.cloud_btn = QPushButton()
+        self.cloud_btn.clicked.connect(self._toggle_cloud)
+        left.addWidget(self.cloud_btn)
+        self._label_cloud()
         root.addLayout(left, 1)
 
         right = QVBoxLayout()
@@ -55908,6 +55963,24 @@ class AdminPanel(QDialog):
     def _set_enabled(self, on):
         for b in self.buttons:
             b.setEnabled(on)
+
+    def _label_cloud(self):
+        self.cloud_btn.setText("NCZ Cloud: OFF (turn on)" if _cloud_off() else "NCZ Cloud: ON (turn off)")
+
+    def _toggle_cloud(self):
+        off = not _cloud_off()
+        ask = ("Turn NCZ Cloud off for everyone? NCZ Drive will be shut down." if off
+               else "Turn NCZ Cloud back on for everyone?")
+        if QMessageBox.question(self, "NCZ Cloud", ask) != QMessageBox.StandardButton.Yes:
+            return
+
+        def job():
+            token, _uid = get_id_token()
+            _http_json(_fdb("config/ncz_cloud_off", token), "PUT", off)
+            _cloud_switch_set(off)
+            return off
+
+        _adm_run(self, job, lambda _res: self._label_cloud(), "Saving...")
 
     def reload(self):
         keep = self.sel["uid"] if self.sel else None
