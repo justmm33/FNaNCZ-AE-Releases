@@ -83,7 +83,9 @@ GITHUB_UNTIL = 1796083200          # 2026-12-01 00:00:00 UTC
 LAUNCHER_FILES = ("main.py", "overlay.py", "controller_input.py", "controller_bridge.py","fan_games.csv","gamejolt_scraper.py")
 # Also downloaded (the `ncz-gm` command line), but the sign-in never fails if the repo doesn't have it. When it is
 # missing locally it is fetched on every start, even with Automatic Updates off.
-OPTIONAL_FILES = ("ncz_gm.py",)
+OPTIONAL_FILES = ("ncz_gm.py",
+                  # Rust speed-ups for main.py (Windows .pyd / Linux .so). main.py works without them (Python fallback).
+                  "ncz_fast.pyd", "ncz_fast.abi3.so")
 ASSETS_PREFIX = "assets/"
 KEEP_LOCAL_ASSETS = ("assets/overlay_hook.dll",)     # never overwritten when it already exists (locally built)
 MANIFEST_NAME = ".ncz_manifest.json"      # path -> upload stamp of the copy on this PC (the host has no git sha)
@@ -1294,6 +1296,18 @@ def _download_to(url, dest, on_bytes, is_cancelled):
                     f.write(chunk)
                     written += len(chunk)
                     on_bytes(len(chunk))
+            if dest.endswith((".pyd", ".so")) and os.path.exists(dest):
+                # a running main.py keeps the module loaded and Windows can't overwrite a loaded DLL, but it can
+                # rename one: move it aside, the new copy is used from the next start
+                try:
+                    if os.path.exists(dest + ".old"):
+                        os.remove(dest + ".old")
+                except OSError:
+                    pass
+                try:
+                    os.replace(dest, dest + ".old")
+                except OSError:
+                    pass
             os.replace(tmp, dest)
             return
         except CloudError as e:
